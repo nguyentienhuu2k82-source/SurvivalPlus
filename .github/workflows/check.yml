@@ -1,0 +1,45 @@
+name: SurvivalPlus API Check
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check Survivalcraft API
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          url = (
+              "https://azuresearch-usnc.nuget.org/"
+              "query?q=survivalcraft&prerelease=true&take=100"
+          )
+
+          with urllib.request.urlopen(url, timeout=60) as r:
+              data = json.load(r)
+
+          print("=== SURVIVALPLUS API CHECK ===")
+          print("Target: API 1.8.1.2")
+
+          for package in data["data"]:
+              print("\nPackage:", package["id"])
+              versions = [
+                  v["version"]
+                  for v in package.get("versions", [])
+              ]
+              print("Versions:", ", ".join(versions))
+
+              if "1.8.1.2" in versions:
+                  print("FOUND EXACT VERSION 1.8.1.2")
+
+          print("\n=== CHECK COMPLETED ===")
+          PY
