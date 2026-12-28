@@ -1,0 +1,731 @@
+name: SurvivalPlus v0.2 Alpha 1
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha1.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Load previous SurvivalPlus source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Prepare project
+        run: |
+          mkdir -p SurvivalPlus package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import textwrap
+          import json
+
+          old = Path(".github/workflows/build.yml")
+          source = old.read_text(encoding="utf-8")
+
+          def extract(filename):
+              pattern = (
+                  r"cat\s*>\s*" +
+                  re.escape(filename) +
+                  r"\s*<<\s*['\"]?EOF['\"]?[ \t]*\n"
+                  r"(.*?)^[ \t]*EOF[ \t]*$"
+              )
+
+              match = re.search(
+                  pattern,
+                  source,
+                  re.MULTILINE | re.DOTALL
+              )
+
+              if not match:
+                  raise RuntimeError(
+                      "Cannot extract " + filename
+                  )
+
+              return textwrap.dedent(match.group(1))
+
+          cs = extract(
+              "SurvivalPlus/SurvivalPlusLoader.cs"
+          )
+
+          project = extract(
+              "SurvivalPlus/SurvivalPlus.csproj"
+          )
+
+          info = json.loads(
+              extract("package/modinfo.json")
+          )
+
+          old_class = (
+              "public sealed class SurvivalPlusLoader"
+          )
+
+          new_class = (
+              "public sealed partial class SurvivalPlusLoader"
+          )
+
+          if old_class not in cs:
+              raise RuntimeError(
+                  "Original loader class not found"
+              )
+
+          cs = cs.replace(old_class, new_class, 1)
+
+          hook = (
+              'ModsManager.RegisterHook('
+              '"DeadBeforeDrops", this);'
+          )
+
+          if hook not in cs:
+              raise RuntimeError(
+                  "Original hook registration not found"
+              )
+
+          cs = cs.replace(
+              hook,
+              hook + "\n            RegisterAlphaHooks();",
+              1
+          )
+
+          project = project.replace(
+              "<Version>0.1.0</Version>",
+              "<Version>0.2.0-alpha.1</Version>"
+          )
+
+          info["Version"] = "0.2.0.1"
+          info["Name"] = "SurvivalPlus"
+          info["Description"] = (
+              "Alpha 1 - Stack 999, Vein Miner 16, "
+              "Keep Inventory, Keep XP and Mini Map"
+          )
+
+          Path(
+              "SurvivalPlus/SurvivalPlusLoader.cs"
+          ).write_text(cs, encoding="utf-8")
+
+          Path(
+              "SurvivalPlus/SurvivalPlus.csproj"
+          ).write_text(project, encoding="utf-8")
+
+          Path(
+              "package/modinfo.json"
+          ).write_text(
+              json.dumps(info, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Original features imported successfully")
+          print("Keep Inventory: imported")
+          print("Keep XP: imported")
+          print("Mini Map: imported")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create Stack 999 and Vein Miner
+        run: |
+          cat > SurvivalPlus/AlphaFeatures.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Game;
+          using GameEntitySystem;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private const int MaxStackSize = 999;
+                  private const int MaxVeinBlocks = 16;
+                  private const int MaxVeinRadius = 12;
+
+                  private readonly Dictionary<Block, int>
+                      originalStackSizes =
+                          new Dictionary<Block, int>();
+
+                  private bool veinMining;
+
+                  private static readonly HashSet<string>
+                      MineableBlocks =
+                          new HashSet<string>(
+                              StringComparer.OrdinalIgnoreCase)
+                  {
+                      "DirtBlock",
+                      "SandBlock",
+                      "GravelBlock",
+                      "GraniteBlock",
+                      "BasaltBlock",
+                      "LimestoneBlock",
+                      "SandstoneBlock",
+                      "ClayBlock",
+                      "CoalOreBlock",
+                      "IronOreBlock",
+                      "CopperOreBlock",
+                      "DiamondOreBlock",
+                      "SulphurOreBlock",
+                      "SaltpeterOreBlock",
+                      "GermaniumOreBlock",
+                      "OakWoodBlock",
+                      "BirchWoodBlock",
+                      "SpruceWoodBlock",
+                      "MimosaWoodBlock",
+                      "TallSpruceWoodBlock"
+                  };
+
+                  private void RegisterAlphaHooks()
+                  {
+                      ModsManager.RegisterHook(
+                          "BlocksInitalized", this);
+
+                      ModsManager.RegisterHook(
+                          "OnProjectLoaded", this);
+
+                      ModsManager.RegisterHook(
+                          "OnBlockDug", this);
+                  }
+
+                  public override void BlocksInitalized()
+                  {
+                      ApplyStackLimit();
+                  }
+
+                  public override void OnProjectLoaded(
+                      Project project)
+                  {
+                      ApplyStackLimit();
+                      veinMining = false;
+                  }
+
+                  private void ApplyStackLimit()
+                  {
+                      Block[] blocks = BlocksManager.Blocks;
+
+                      if (blocks == null)
+                          return;
+
+                      for (int i = 1; i < blocks.Length; i++)
+                      {
+                          Block block = blocks[i];
+
+                          if (block == null)
+                              continue;
+
+                          if (block.MaxStacking <= 1)
+                              continue;
+
+                          if (block.MaxStacking >= MaxStackSize)
+                              continue;
+
+                          if (block.Durability >= 0)
+                              continue;
+
+                          if (block.IsNonDuplicable)
+                              continue;
+
+                          if (block.IsEditable)
+                              continue;
+
+                          if (block is ClothingBlock)
+                              continue;
+
+                          if (block is FluidBlock)
+                              continue;
+
+                          if (!originalStackSizes.ContainsKey(block))
+                          {
+                              originalStackSizes.Add(
+                                  block,
+                                  block.MaxStacking);
+                          }
+
+                          block.MaxStacking = MaxStackSize;
+                      }
+                  }
+
+                  public override void ModDispose()
+                  {
+                      foreach (var entry in originalStackSizes)
+                      {
+                          if (entry.Key.MaxStacking == MaxStackSize)
+                              entry.Key.MaxStacking = entry.Value;
+                      }
+
+                      originalStackSizes.Clear();
+                      veinMining = false;
+                  }
+
+                  private static bool IsVeinMineable(Block block)
+                  {
+                      if (block == null)
+                          return false;
+
+                      if (block is FluidBlock)
+                          return false;
+
+                      if (block.IsEditable ||
+                          block.IsNonDuplicable ||
+                          block.DefaultIsInteractive)
+                      {
+                          return false;
+                      }
+
+                      string name = block.GetType().Name;
+
+                      return MineableBlocks.Contains(name)
+                          || name.EndsWith(
+                              "OreBlock",
+                              StringComparison.Ordinal)
+                          || name.EndsWith(
+                              "WoodBlock",
+                              StringComparison.Ordinal);
+                  }
+
+                  private static int GetAllowedExtraBlocks(
+                      ComponentMiner miner,
+                      int toolValue,
+                      int initialDamage)
+                  {
+                      int allowed = MaxVeinBlocks - 1;
+
+                      if (toolValue == 0)
+                          return allowed;
+
+                      int id = Terrain.ExtractContents(toolValue);
+                      Block tool = BlocksManager.Blocks[id];
+
+                      if (tool == null)
+                          return 0;
+
+                      int durability = tool.GetDurability(toolValue);
+
+                      if (durability < 0)
+                          return allowed;
+
+                      int damage = tool.GetDamage(toolValue);
+
+                      int remaining =
+                          durability - damage -
+                          Math.Max(0, initialDamage) - 1;
+
+                      return Math.Clamp(
+                          remaining,
+                          0,
+                          allowed);
+                  }
+
+                  private static bool WithinRadius(
+                      Point3 p,
+                      Point3 origin)
+                  {
+                      int dx = p.X - origin.X;
+                      int dy = p.Y - origin.Y;
+                      int dz = p.Z - origin.Z;
+
+                      return dx * dx + dy * dy + dz * dz
+                          <= MaxVeinRadius * MaxVeinRadius;
+                  }
+
+                  private static void QueueNeighbors(
+                      Point3 current,
+                      Point3 origin,
+                      Queue<Point3> queue,
+                      HashSet<Point3> visited)
+                  {
+                      for (int dy = -1; dy <= 1; dy++)
+                      {
+                          for (int dx = -1; dx <= 1; dx++)
+                          {
+                              for (int dz = -1; dz <= 1; dz++)
+                              {
+                                  if (dx == 0 &&
+                                      dy == 0 &&
+                                      dz == 0)
+                                  {
+                                      continue;
+                                  }
+
+                                  Point3 point = new Point3(
+                                      current.X + dx,
+                                      current.Y + dy,
+                                      current.Z + dz);
+
+                                  if (!WithinRadius(point, origin))
+                                      continue;
+
+                                  if (point.Y <= 0 ||
+                                      point.Y >= 255)
+                                  {
+                                      continue;
+                                  }
+
+                                  if (visited.Add(point))
+                                      queue.Enqueue(point);
+                              }
+                          }
+                      }
+                  }
+
+                  private static void GatherNewDrops(
+                      ComponentPlayer player,
+                      List<Pickable> newDrops,
+                      Point3 point)
+                  {
+                      Vector3 target =
+                          player.ComponentBody.Position +
+                          new Vector3(0f, 0.6f, 0f);
+
+                      foreach (Pickable item in newDrops)
+                      {
+                          if (item == null ||
+                              item.Count <= 0 ||
+                              item.StuckMatrix.HasValue)
+                          {
+                              continue;
+                          }
+
+                          Vector3 p = item.Position;
+
+                          float dx = p.X - point.X - 0.5f;
+                          float dy = p.Y - point.Y - 0.5f;
+                          float dz = p.Z - point.Z - 0.5f;
+
+                          if (dx * dx + dy * dy + dz * dz > 4f)
+                              continue;
+
+                          if (item.OwnerEntity != null &&
+                              item.OwnerEntity != player.Entity)
+                          {
+                              continue;
+                          }
+
+                          item.Position = target;
+                          item.Velocity = Vector3.Zero;
+                      }
+                  }
+
+                  public override void OnBlockDug(
+                      ComponentMiner miner,
+                      BlockPlacementData digValue,
+                      int cellValue,
+                      ref int durabilityReduction,
+                      ref bool mute,
+                      ref int playerDataDugAdd)
+                  {
+                      if (veinMining || miner == null)
+                          return;
+
+                      ComponentPlayer player = miner.ComponentPlayer;
+
+                      if (player == null ||
+                          player.ComponentBody == null)
+                      {
+                          return;
+                      }
+
+                      if (!player.ComponentBody.IsCrouching &&
+                          !player.ComponentBody.IsSneaking)
+                      {
+                          return;
+                      }
+
+                      if (miner.m_subsystemGameInfo
+                          .WorldSettings.GameMode ==
+                          GameMode.Creative)
+                      {
+                          return;
+                      }
+
+                      int targetId =
+                          Terrain.ExtractContents(cellValue);
+
+                      if (targetId == 0)
+                          return;
+
+                      Block targetBlock =
+                          BlocksManager.Blocks[targetId];
+
+                      if (!IsVeinMineable(targetBlock))
+                          return;
+
+                      int toolValue = miner.ActiveBlockValue;
+                      int toolId =
+                          Terrain.ExtractContents(toolValue);
+
+                      Block tool = BlocksManager.Blocks[toolId];
+
+                      if (tool == null)
+                          return;
+
+                      int toolLevel =
+                          tool.GetToolLevel(toolValue);
+
+                      if (toolLevel <
+                          targetBlock.GetRequiredToolLevel(cellValue))
+                      {
+                          return;
+                      }
+
+                      if (toolValue != 0 &&
+                          !miner.IsLevelSufficientForTool(toolValue))
+                      {
+                          return;
+                      }
+
+                      int allowed = GetAllowedExtraBlocks(
+                          miner,
+                          toolValue,
+                          durabilityReduction);
+
+                      if (allowed <= 0)
+                      {
+                          player.ComponentGui?.DisplaySmallMessage(
+                              "Vein Miner: Low durability",
+                              new Color(255, 150, 50),
+                              false,
+                              false);
+
+                          return;
+                      }
+
+                      SubsystemTerrain subsystem =
+                          miner.m_subsystemTerrain;
+
+                      Terrain terrain = subsystem?.Terrain;
+
+                      if (terrain == null)
+                          return;
+
+                      Point3 origin = new Point3(
+                          digValue.CellFace.X,
+                          digValue.CellFace.Y,
+                          digValue.CellFace.Z);
+
+                      if (terrain.GetCellContents(
+                          origin.X,
+                          origin.Y,
+                          origin.Z) == targetId)
+                      {
+                          return;
+                      }
+
+                      Queue<Point3> queue =
+                          new Queue<Point3>();
+
+                      HashSet<Point3> visited =
+                          new HashSet<Point3>();
+
+                      visited.Add(origin);
+
+                      QueueNeighbors(
+                          origin,
+                          origin,
+                          queue,
+                          visited);
+
+                      int mined = 0;
+
+                      SubsystemPickables pickables =
+                          player.m_subsystemPickables;
+
+                      List<Pickable> newDrops =
+                          new List<Pickable>();
+
+                      Action<Pickable> capture =
+                          item => newDrops.Add(item);
+
+                      veinMining = true;
+
+                      try
+                      {
+                          while (queue.Count > 0 &&
+                                 mined < allowed)
+                          {
+                              Point3 point = queue.Dequeue();
+
+                              if (!terrain.IsCellValid(
+                                  point.X,
+                                  point.Y,
+                                  point.Z))
+                              {
+                                  continue;
+                              }
+
+                              if (terrain.GetChunkAtCell(
+                                  point.X,
+                                  point.Z) == null)
+                              {
+                                  continue;
+                              }
+
+                              int value = terrain.GetCellValue(
+                                  point.X,
+                                  point.Y,
+                                  point.Z);
+
+                              if (Terrain.ExtractContents(value)
+                                  != targetId)
+                              {
+                                  continue;
+                              }
+
+                              if (targetBlock.GetRequiredToolLevel(
+                                  value) > toolLevel)
+                              {
+                                  continue;
+                              }
+
+                              if (targetBlock.IsInteractive(
+                                  subsystem, value))
+                              {
+                                  continue;
+                              }
+
+                              if (targetBlock.IsEditable_(value) ||
+                                  targetBlock.IsNonDuplicable_(value))
+                              {
+                                  continue;
+                              }
+
+                              if (miner.CalculateDigTime(
+                                  value,
+                                  toolValue) >= float.MaxValue)
+                              {
+                                  continue;
+                              }
+
+                              newDrops.Clear();
+
+                              if (pickables != null)
+                                  pickables.PickableAdded += capture;
+
+                              try
+                              {
+                                  subsystem.DestroyCell(
+                                      toolLevel,
+                                      point.X,
+                                      point.Y,
+                                      point.Z,
+                                      0,
+                                      false,
+                                      true);
+                              }
+                              finally
+                              {
+                                  if (pickables != null)
+                                      pickables.PickableAdded -= capture;
+                              }
+
+                              if (terrain.GetCellContents(
+                                  point.X,
+                                  point.Y,
+                                  point.Z) == targetId)
+                              {
+                                  continue;
+                              }
+
+                              mined++;
+                              durabilityReduction++;
+                              playerDataDugAdd++;
+
+                              GatherNewDrops(
+                                  player,
+                                  newDrops,
+                                  point);
+
+                              QueueNeighbors(
+                                  point,
+                                  origin,
+                                  queue,
+                                  visited);
+                          }
+                      }
+                      finally
+                      {
+                          veinMining = false;
+                      }
+
+                      if (mined > 0)
+                      {
+                          player.ComponentGui?.DisplaySmallMessage(
+                              "Vein Miner: " +
+                              (mined + 1) +
+                              "/16 blocks",
+                              new Color(98, 235, 151),
+                              false,
+                              false);
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Compile SurvivalPlus Alpha 1
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package SurvivalPlus.scmod
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-v0.2-Alpha1.scmod \
+            modinfo.json \
+            SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-v0.2-Alpha1.scmod
+
+          echo "## SurvivalPlus v0.2 Alpha 1" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Stack limit: 999" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Vein Miner: 16 blocks" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Activation: Crouch" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Keep Inventory: imported" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Keep XP: imported" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Mini Map: imported" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android testing required" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download SurvivalPlus Alpha 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-v0.2-Alpha1
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Download complete source code
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha1-Source
+          path: |
+            SurvivalPlus/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 30
