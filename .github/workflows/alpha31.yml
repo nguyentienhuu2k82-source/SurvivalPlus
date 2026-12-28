@@ -1,0 +1,977 @@
+name: SurvivalPlus Alpha 3.1 Clean UI
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha31.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Find Alpha 3 source
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          RUN_ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha3.yml/runs?branch=main&status=success&per_page=50" \
+            --jq '[.workflow_runs[] | select(.head_sha | startswith("6d6ba6b"))][0].id // empty')
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Original Alpha 3 run not found"
+            exit 1
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Alpha 3 run: $RUN_ID"
+
+      - name: Download Alpha 3 source
+        uses: actions/download-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha3-Source
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          path: previous
+
+      - name: Prepare Alpha 3.1 project
+        run: |
+          mkdir -p SurvivalPlus package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import shutil
+          import re
+
+          root = Path("previous")
+
+          required = [
+              "SurvivalPlusLoader.cs",
+              "AlphaFeatures.cs",
+              "TouchControls.cs",
+              "AdvancedMap.cs",
+              "SurvivalPlus.csproj",
+              "modinfo.json"
+          ]
+
+          for name in required:
+              files = list(root.rglob(name))
+
+              if len(files) != 1:
+                  raise RuntimeError(
+                      "Missing or duplicate: " + name
+                  )
+
+              folder = (
+                  "package"
+                  if name == "modinfo.json"
+                  else "SurvivalPlus"
+              )
+
+              shutil.copyfile(
+                  files[0],
+                  Path(folder) / name
+              )
+
+              print("Imported:", name)
+
+          def replace_once(text, old, new):
+              if text.count(old) != 1:
+                  raise RuntimeError(
+                      "Unexpected source layout: " + old
+                  )
+
+              return text.replace(old, new, 1)
+
+          controls = Path(
+              "SurvivalPlus/TouchControls.cs"
+          )
+
+          cs = controls.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "PositionAlphaButtons(player, controls);",
+              "PositionAlphaButtons(player, controls);"
+              "\n            UpdateCleanUI(gui, player, controls);"
+          )
+
+          cs = replace_once(
+              cs,
+              "touchControls.Clear();",
+              "touchControls.Clear();"
+              "\n            CleanupCleanUI();"
+          )
+
+          controls.write_text(cs, encoding="utf-8")
+
+          project = Path(
+              "SurvivalPlus/SurvivalPlus.csproj"
+          )
+
+          cs = project.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "0.2.0-alpha.3",
+              "0.2.0-alpha.3.1"
+          )
+
+          project.write_text(cs, encoding="utf-8")
+
+          infofile = Path("package/modinfo.json")
+
+          info = json.loads(
+              infofile.read_text(encoding="utf-8")
+          )
+
+          info["Version"] = "0.2.0.31"
+
+          info["Name"] = "SurvivalPlus"
+
+          info["Description"] = (
+              "Alpha 3.1 Clean UI - "
+              "Transparent Controls, Repositioned D-Pad, "
+              "Hotbar Inventory, Centered Menu, "
+              "Advanced Mini Map, Stack 999, "
+              "Vein Miner 16, Keep Inventory and XP"
+          )
+
+          infofile.write_text(
+              json.dumps(info, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Alpha 3.1 prepared successfully")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create Clean UI system
+        run: |
+          cat > SurvivalPlus/CleanUI.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private const float MoveOffsetX = 0.052f;
+                  private const float MoveOffsetY = -0.065f;
+
+                  private const float JumpWidth = 96f;
+                  private const float JumpHeight = 86f;
+
+                  private const float VeinWidth = 96f;
+                  private const float VeinHeight = 46f;
+
+                  private const float ZoomWidth = 78f;
+                  private const float ZoomHeight = 46f;
+
+                  private sealed class CleanUIState
+                  {
+                      public ComponentPlayer Player;
+
+                      public Dictionary<Widget, Matrix>
+                          OriginalTransforms =
+                              new Dictionary<Widget, Matrix>();
+
+                      public Dictionary<Widget, Vector2>
+                          CurrentOffsets =
+                              new Dictionary<Widget, Vector2>();
+
+                      public Dictionary<Widget, bool>
+                          OriginalClipping =
+                              new Dictionary<Widget, bool>();
+
+                      public void Restore()
+                      {
+                          foreach (var pair in OriginalTransforms)
+                          {
+                              if (pair.Key != null)
+                                  pair.Key.RenderTransform =
+                                      pair.Value;
+                          }
+
+                          foreach (var pair in OriginalClipping)
+                          {
+                              if (pair.Key != null)
+                                  pair.Key.ClampToBounds =
+                                      pair.Value;
+                          }
+
+                          OriginalTransforms.Clear();
+                          CurrentOffsets.Clear();
+                          OriginalClipping.Clear();
+                      }
+                  }
+
+                  private readonly Dictionary<
+                      PlayerData, CleanUIState>
+                      cleanUIStates =
+                          new Dictionary<
+                              PlayerData, CleanUIState>();
+
+                  private CleanUIState GetCleanUIState(
+                      ComponentPlayer player)
+                  {
+                      PlayerData data = player.PlayerData;
+
+                      if (cleanUIStates.TryGetValue(
+                          data,
+                          out CleanUIState state))
+                      {
+                          if (state.Player == player)
+                              return state;
+
+                          state.Restore();
+                          cleanUIStates.Remove(data);
+                      }
+
+                      state = new CleanUIState();
+
+                      state.Player = player;
+
+                      cleanUIStates.Add(data, state);
+
+                      return state;
+                  }
+
+                  private static Matrix GetOriginalTransform(
+                      CleanUIState state,
+                      Widget widget)
+                  {
+                      if (!state.OriginalTransforms.TryGetValue(
+                          widget,
+                          out Matrix original))
+                      {
+                          original = widget.RenderTransform;
+
+                          state.OriginalTransforms.Add(
+                              widget,
+                              original);
+                      }
+
+                      return original;
+                  }
+
+                  private static void AllowWidgetMovement(
+                      CleanUIState state,
+                      Widget widget,
+                      Widget root)
+                  {
+                      if (widget == null)
+                          return;
+
+                      Widget current = widget.ParentWidget;
+
+                      int depth = 0;
+
+                      while (current != null &&
+                             current != root &&
+                             depth < 12)
+                      {
+                          if (current.ClampToBounds)
+                          {
+                              if (!state.OriginalClipping
+                                  .ContainsKey(current))
+                              {
+                                  state.OriginalClipping.Add(
+                                      current,
+                                      current.ClampToBounds);
+                              }
+
+                              current.ClampToBounds = false;
+                          }
+
+                          current = current.ParentWidget;
+                          depth++;
+                      }
+                  }
+
+                  private static void SetCleanOffset(
+                      CleanUIState state,
+                      Widget widget,
+                      Vector2 offset)
+                  {
+                      if (widget == null)
+                          return;
+
+                      if (!float.IsFinite(offset.X) ||
+                          !float.IsFinite(offset.Y))
+                      {
+                          return;
+                      }
+
+                      if (state.CurrentOffsets.TryGetValue(
+                          widget,
+                          out Vector2 current))
+                      {
+                          if (MathF.Abs(
+                              current.X - offset.X) < 0.2f &&
+                              MathF.Abs(
+                              current.Y - offset.Y) < 0.2f)
+                          {
+                              return;
+                          }
+                      }
+
+                      Matrix original =
+                          GetOriginalTransform(state, widget);
+
+                      Matrix translation =
+                          Matrix.CreateTranslation(
+                              offset.X,
+                              offset.Y,
+                              0f);
+
+                      widget.RenderTransform =
+                          original * translation;
+
+                      state.CurrentOffsets[widget] = offset;
+                  }
+
+                  private static Vector2 GetWidgetCenter(
+                      Widget widget)
+                  {
+                      return widget.WidgetToScreen(
+                          widget.ActualSize * 0.5f);
+                  }
+
+                  private static bool IsLayoutReady(
+                      Widget widget)
+                  {
+                      return widget != null &&
+                          widget.ParentWidget != null &&
+                          widget.ActualSize.X > 1f &&
+                          widget.ActualSize.Y > 1f;
+                  }
+
+                  private static void MoveToPosition(
+                      CleanUIState state,
+                      Widget root,
+                      Widget widget,
+                      Vector2 targetInRoot)
+                  {
+                      if (!IsLayoutReady(widget) ||
+                          root == null ||
+                          !widget.IsVisibleGlobal)
+                      {
+                          return;
+                      }
+
+                      AllowWidgetMovement(
+                          state,
+                          widget,
+                          root);
+
+                      Vector2 currentScreen =
+                          GetWidgetCenter(widget);
+
+                      Vector2 targetScreen =
+                          root.WidgetToScreen(targetInRoot);
+
+                      ContainerWidget parent =
+                          widget.ParentWidget;
+
+                      Vector2 currentLocal =
+                          parent.ScreenToWidget(currentScreen);
+
+                      Vector2 targetLocal =
+                          parent.ScreenToWidget(targetScreen);
+
+                      Vector2 delta =
+                          targetLocal - currentLocal;
+
+                      if (MathF.Abs(delta.X) < 0.5f &&
+                          MathF.Abs(delta.Y) < 0.5f)
+                      {
+                          return;
+                      }
+
+                      Vector2 oldOffset = Vector2.Zero;
+
+                      state.CurrentOffsets.TryGetValue(
+                          widget,
+                          out oldOffset);
+
+                      Vector2 newOffset =
+                          oldOffset + delta;
+
+                      float maxX =
+                          Math.Max(500f, root.ActualSize.X * 2f);
+
+                      float maxY =
+                          Math.Max(500f, root.ActualSize.Y * 2f);
+
+                      if (MathF.Abs(newOffset.X) > maxX ||
+                          MathF.Abs(newOffset.Y) > maxY)
+                      {
+                          return;
+                      }
+
+                      SetCleanOffset(
+                          state,
+                          widget,
+                          newOffset);
+                  }
+
+                  private static void MoveDirectionPad(
+                      CleanUIState state,
+                      ComponentGui gui,
+                      ContainerWidget root,
+                      float width,
+                      float height)
+                  {
+                      Widget move = gui.m_moveContainerWidget;
+
+                      if (!IsLayoutReady(move))
+                          return;
+
+                      AllowWidgetMovement(
+                          state,
+                          move,
+                          root);
+
+                      Vector2 start =
+                          root.WidgetToScreen(Vector2.Zero);
+
+                      Vector2 end =
+                          root.WidgetToScreen(
+                              new Vector2(
+                                  width * MoveOffsetX,
+                                  height * MoveOffsetY));
+
+                      ContainerWidget parent =
+                          move.ParentWidget;
+
+                      Vector2 offset =
+                          parent.ScreenToWidget(end)
+                          - parent.ScreenToWidget(start);
+
+                      SetCleanOffset(
+                          state,
+                          move,
+                          offset);
+                  }
+
+                  private static void MoveInventoryButton(
+                      CleanUIState state,
+                      ComponentGui gui,
+                      ContainerWidget root,
+                      float width,
+                      float height)
+                  {
+                      ButtonWidget inventory =
+                          gui.m_inventoryButtonWidget;
+
+                      if (!IsLayoutReady(inventory))
+                          return;
+
+                      float targetX = width * 0.748f;
+                      float targetY = height * 0.929f;
+
+                      Widget hotbar =
+                          gui.ShortInventoryWidget;
+
+                      if (IsLayoutReady(hotbar) &&
+                          hotbar.IsVisibleGlobal)
+                      {
+                          Vector2 rightEdge =
+                              hotbar.WidgetToScreen(
+                                  new Vector2(
+                                      hotbar.ActualSize.X,
+                                      hotbar.ActualSize.Y * 0.5f));
+
+                          Vector2 localEdge =
+                              root.ScreenToWidget(rightEdge);
+
+                          float buttonWidth =
+                              inventory.ActualSize.X *
+                              inventory.GlobalScale /
+                              Math.Max(root.GlobalScale, 0.01f);
+
+                          float proposedX =
+                              localEdge.X +
+                              buttonWidth * 0.5f +
+                              6f;
+
+                          if (proposedX > width * 0.55f &&
+                              proposedX < width * 0.90f)
+                          {
+                              targetX = proposedX;
+                          }
+
+                          if (localEdge.Y > height * 0.75f &&
+                              localEdge.Y < height)
+                          {
+                              targetY = localEdge.Y;
+                          }
+                      }
+
+                      float halfHeight =
+                          inventory.ActualSize.Y *
+                          inventory.GlobalScale /
+                          Math.Max(root.GlobalScale, 0.01f)
+                          * 0.5f;
+
+                      targetY = Math.Min(
+                          targetY,
+                          height - halfHeight - 4f);
+
+                      MoveToPosition(
+                          state,
+                          root,
+                          inventory,
+                          new Vector2(targetX, targetY));
+                  }
+
+                  private static void MoveTopMenu(
+                      CleanUIState state,
+                      ComponentGui gui,
+                      ContainerWidget root,
+                      float width,
+                      float height)
+                  {
+                      float center = width * 0.525f;
+
+                      float menuGap = Math.Clamp(
+                          height * 0.055f,
+                          30f,
+                          48f);
+
+                      float top = Math.Clamp(
+                          height * 0.064f,
+                          33f,
+                          53f);
+
+                      MoveToPosition(
+                          state,
+                          root,
+                          gui.m_backButtonWidget,
+                          new Vector2(
+                              center - menuGap,
+                              top));
+
+                      MoveToPosition(
+                          state,
+                          root,
+                          gui.m_moreButtonWidget,
+                          new Vector2(
+                              center + menuGap,
+                              top));
+
+                      Widget more =
+                          gui.m_moreContentsWidget;
+
+                      if (IsLayoutReady(more) &&
+                          more.IsVisibleGlobal)
+                      {
+                          float scale =
+                              more.GlobalScale /
+                              Math.Max(
+                                  root.GlobalScale,
+                                  0.01f);
+
+                          float menuHeight =
+                              more.ActualSize.Y * scale;
+
+                          float menuWidth =
+                              more.ActualSize.X * scale;
+
+                          if (menuWidth < width * 0.9f &&
+                              menuHeight < height * 0.75f)
+                          {
+                              float menuY =
+                                  top * 2f +
+                                  menuHeight * 0.5f +
+                                  8f;
+
+                              menuY = Math.Min(
+                                  menuY,
+                                  height -
+                                  menuHeight * 0.5f -
+                                  10f);
+
+                              MoveToPosition(
+                                  state,
+                                  root,
+                                  more,
+                                  new Vector2(
+                                      center,
+                                      menuY));
+                          }
+                      }
+                  }
+
+                  private static void MovePostureButtons(
+                      CleanUIState state,
+                      ComponentGui gui,
+                      ContainerWidget root,
+                      float width,
+                      float height)
+                  {
+                      float buttonX = Math.Clamp(
+                          width * 0.034f,
+                          36f,
+                          64f);
+
+                      float firstY = Math.Clamp(
+                          height * 0.105f,
+                          45f,
+                          85f);
+
+                      float spacing = Math.Clamp(
+                          height * 0.125f,
+                          68f,
+                          92f);
+
+                      MoveToPosition(
+                          state,
+                          root,
+                          gui.m_clothingButtonWidget,
+                          new Vector2(
+                              buttonX,
+                              firstY));
+
+                      MoveToPosition(
+                          state,
+                          root,
+                          gui.m_crouchButtonWidget,
+                          new Vector2(
+                              buttonX,
+                              firstY + spacing));
+
+                      if (gui.m_mountButtonWidget != null &&
+                          gui.m_mountButtonWidget.IsVisibleGlobal)
+                      {
+                          MoveToPosition(
+                              state,
+                              root,
+                              gui.m_mountButtonWidget,
+                              new Vector2(
+                                  buttonX,
+                                  firstY + spacing * 2f));
+                      }
+                  }
+
+                  private static void ApplyTransparentStyle(
+                      BitmapButtonWidget button,
+                      Color textColor,
+                      float fontScale)
+                  {
+                      if (button == null)
+                          return;
+
+                      button.Color = textColor;
+
+                      button.FontScale = fontScale;
+
+                      if (button.m_rectangleWidget != null)
+                      {
+                          button.m_rectangleWidget.ColorTransform =
+                              new Color(0, 0, 0, 64);
+                      }
+
+                      if (button.m_imageWidget != null)
+                      {
+                          button.m_imageWidget.IsVisible = false;
+                      }
+
+                      if (button.m_labelWidget != null)
+                      {
+                          button.m_labelWidget.ColorTransform =
+                              Color.White;
+                      }
+
+                      if (button.IsClicked &&
+                          button.m_rectangleWidget != null)
+                      {
+                          button.m_rectangleWidget.ColorTransform =
+                              new Color(0, 0, 0, 125);
+                      }
+                  }
+
+                  private void StyleCustomControls(
+                      ComponentPlayer player,
+                      TouchControls controls,
+                      float width,
+                      float height)
+                  {
+                      if (controls == null)
+                          return;
+
+                      AdvancedMapState map =
+                          GetMapState(player.PlayerData);
+
+                      float upperMargin = Math.Clamp(
+                          height * 0.395f,
+                          125f,
+                          330f);
+
+                      if (controls.JumpButton != null)
+                      {
+                          BitmapButtonWidget jump =
+                              controls.JumpButton;
+
+                          jump.Size = new Vector2(
+                              JumpWidth,
+                              JumpHeight);
+
+                          jump.Margin = new Vector2(
+                              Math.Clamp(
+                                  width * 0.032f,
+                                  24f,
+                                  60f),
+                              Math.Clamp(
+                                  height * 0.225f,
+                                  90f,
+                                  190f));
+
+                          jump.Text = "JUMP";
+
+                          ApplyTransparentStyle(
+                              jump,
+                              new Color(
+                                  255, 255, 255),
+                              0.80f);
+                      }
+
+                      if (controls.VeinButton != null)
+                      {
+                          BitmapButtonWidget vein =
+                              controls.VeinButton;
+
+                          vein.Size = new Vector2(
+                              VeinWidth,
+                              VeinHeight);
+
+                          vein.Margin = new Vector2(
+                              108f,
+                              upperMargin);
+
+                          Color color =
+                              controls.VeinEnabled
+                              ? new Color(103, 255, 151)
+                              : new Color(245, 245, 245);
+
+                          ApplyTransparentStyle(
+                              vein,
+                              color,
+                              0.72f);
+                      }
+
+                      if (map.ZoomButton != null)
+                      {
+                          BitmapButtonWidget zoom =
+                              map.ZoomButton;
+
+                          zoom.Size = new Vector2(
+                              ZoomWidth,
+                              ZoomHeight);
+
+                          zoom.Margin = new Vector2(
+                              20f,
+                              upperMargin);
+
+                          ApplyTransparentStyle(
+                              zoom,
+                              new Color(132, 226, 255),
+                              0.72f);
+                      }
+                  }
+
+                  private void UpdateCleanUI(
+                      ComponentGui gui,
+                      ComponentPlayer player,
+                      TouchControls controls)
+                  {
+                      if (gui == null ||
+                          player?.PlayerData == null ||
+                          player.GuiWidget == null ||
+                          controls == null)
+                      {
+                          return;
+                      }
+
+                      ContainerWidget root =
+                          player.GuiWidget;
+
+                      float width = root.ActualSize.X;
+                      float height = root.ActualSize.Y;
+
+                      if (width < 300f ||
+                          height < 180f)
+                      {
+                          return;
+                      }
+
+                      if (!float.IsFinite(width) ||
+                          !float.IsFinite(height))
+                      {
+                          return;
+                      }
+
+                      CleanUIState state =
+                          GetCleanUIState(player);
+
+                      StyleCustomControls(
+                          player,
+                          controls,
+                          width,
+                          height);
+
+                      MoveDirectionPad(
+                          state,
+                          gui,
+                          root,
+                          width,
+                          height);
+
+                      MoveInventoryButton(
+                          state,
+                          gui,
+                          root,
+                          width,
+                          height);
+
+                      MoveTopMenu(
+                          state,
+                          gui,
+                          root,
+                          width,
+                          height);
+
+                      MovePostureButtons(
+                          state,
+                          gui,
+                          root,
+                          width,
+                          height);
+                  }
+
+                  private void CleanupCleanUI()
+                  {
+                      foreach (var pair in cleanUIStates)
+                      {
+                          pair.Value.Restore();
+                      }
+
+                      cleanUIStates.Clear();
+                  }
+              }
+          }
+          EOF
+
+      - name: Validate Alpha 3.1 source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = "\n".join(
+              p.read_text(encoding="utf-8")
+              for p in Path("SurvivalPlus").glob("*.cs")
+          )
+
+          checks = {
+              "Stack 999": "MaxStackSize = 999",
+              "Vein Miner 16": "MaxVeinBlocks = 16",
+              "Jump button": "SurvivalPlusJump",
+              "VM toggle": "SurvivalPlusVein",
+              "Split Touch": "LookControlMode.SplitTouch",
+              "Keep Inventory": "DeadBeforeDrops",
+              "Keep XP": "ReduceLevelUponDeath",
+              "Creature radar": "RefreshRadar",
+              "Advanced map": "RefreshAdvancedTerrain",
+              "Zoom": "SurvivalPlusZoom",
+              "Transparent buttons": "ApplyTransparentStyle",
+              "D-Pad position": "MoveDirectionPad",
+              "Hotbar inventory": "MoveInventoryButton",
+              "Centered menu": "MoveTopMenu",
+              "Posture controls": "MovePostureButtons"
+          }
+
+          for name, token in checks.items():
+              if token not in source:
+                  raise RuntimeError(
+                      "Missing code: " + name
+                  )
+
+              print("Source found:", name)
+
+          print("Alpha 3.1 source validation complete")
+          PY
+
+      - name: Compile SurvivalPlus Alpha 3.1
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package SurvivalPlus Alpha 3.1
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-v0.2-Alpha3.1.scmod \
+            modinfo.json \
+            SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-v0.2-Alpha3.1.scmod
+
+          echo "## SurvivalPlus Alpha 3.1 Clean UI" >> "$GITHUB_STEP_SUMMARY"
+          echo "- API 1.8.1.2" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Repositioned D-Pad" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Hotbar inventory button" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Centered top menu" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Compact posture controls" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Transparent VM, JUMP and ZOOM" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Alpha 3 features imported" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android testing required" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download SurvivalPlus Alpha 3.1
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-v0.2-Alpha3.1
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Download Alpha 3.1 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha31-Source
+          path: |
+            SurvivalPlus/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 30
