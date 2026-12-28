@@ -16,12 +16,14 @@ jobs:
     steps:
       - uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: |
+            8.0.x
+            9.0.x
 
       - name: Install tools
         run: |
           dotnet tool install --tool-path ./tools ilspycmd --version 9.1.0.7988
-          dotnet new classlib -n Inspector -f net8.0
+          dotnet new classlib -n Inspector -f net9.0
           dotnet nuget add source https://nuget.fury.io/survivalcraftapi --name SCAPI
 
       - name: Download API
