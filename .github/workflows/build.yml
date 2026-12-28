@@ -1,0 +1,605 @@
+name: Build SurvivalPlus Mod
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Create SurvivalPlus project
+        run: |
+          mkdir -p SurvivalPlus
+          mkdir -p package
+          mkdir -p output
+
+          cat > SurvivalPlus/SurvivalPlus.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net9.0</TargetFramework>
+              <AssemblyName>SurvivalPlus</AssemblyName>
+              <RootNamespace>SurvivalPlus</RootNamespace>
+              <Version>0.1.0</Version>
+              <Nullable>disable</Nullable>
+              <ImplicitUsings>disable</ImplicitUsings>
+              <LangVersion>latest</LangVersion>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference
+                Include="SurvivalcraftAPI.Survivalcraft"
+                Version="[1.8.1.2]" />
+            </ItemGroup>
+          </Project>
+          EOF
+
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create mod information
+        run: |
+          cat > package/modinfo.json <<'EOF'
+          {
+            "Name": "SurvivalPlus",
+            "Version": "0.1.0",
+            "ApiVersion": "1.8",
+            "GameVersion": "2.4",
+            "PackageName": "vn.huu.survivalplus",
+            "Author": "Huu",
+            "Description": "Keep Inventory, Keep Experience and Mini Map",
+            "Dependencies": []
+          }
+          EOF
+
+      - name: Create SurvivalPlus source code
+        run: |
+          cat > SurvivalPlus/SurvivalPlusLoader.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using System.Linq;
+          using Engine;
+          using Engine.Graphics;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed class SurvivalPlusLoader : ModLoader
+              {
+                  private sealed class SavedPlayer
+                  {
+                      public float Level;
+                      public int ActiveSlot;
+                      public int[] Values;
+                      public int[] Counts;
+
+                      public Dictionary<ClothingSlot, int[]> Clothes
+                          = new Dictionary<ClothingSlot, int[]>();
+                  }
+
+                  private sealed class MapCache
+                  {
+                      public Color[,] Colors = new Color[41, 41];
+                      public long NextUpdate;
+                      public int CenterX;
+                      public int CenterZ;
+                  }
+
+                  private readonly Dictionary<PlayerData, SavedPlayer>
+                      savedPlayers = new Dictionary<PlayerData, SavedPlayer>();
+
+                  private readonly Dictionary<PlayerData, Vector3>
+                      deathPoints = new Dictionary<PlayerData, Vector3>();
+
+                  private readonly Dictionary<PlayerData, MapCache>
+                      maps = new Dictionary<PlayerData, MapCache>();
+
+                  private readonly PrimitivesRenderer2D renderer
+                      = new PrimitivesRenderer2D();
+
+                  private const int Radius = 20;
+                  private const int BlockStep = 3;
+                  private const int RefreshMs = 500;
+
+                  public override void __ModInitialize()
+                  {
+                      ModsManager.RegisterHook("DeadBeforeDrops", this);
+                      ModsManager.RegisterHook("OnPlayerSpawned", this);
+                      ModsManager.RegisterHook("OnLevelUpdate", this);
+                      ModsManager.RegisterHook("OnCreatureDied", this);
+                      ModsManager.RegisterHook("GuiDraw", this);
+                      ModsManager.RegisterHook("OnProjectDisposed", this);
+                  }
+
+                  public override void OnLevelUpdate(ComponentLevel level)
+                  {
+                      ComponentPlayer player = level.m_componentPlayer;
+
+                      if (player?.PlayerData != null)
+                      {
+                          player.PlayerData.ReduceLevelUponDeath = false;
+                      }
+                  }
+
+                  public override void OnCreatureDied(
+                      ComponentHealth health,
+                      Injury injury,
+                      ref int experienceOrbDrop,
+                      ref bool calculateInKill)
+                  {
+                      ComponentPlayer player = health.m_componentPlayer;
+
+                      if (player?.PlayerData == null)
+                          return;
+
+                      player.PlayerData.ReduceLevelUponDeath = false;
+
+                      experienceOrbDrop = 0;
+                  }
+
+                  public override void DeadBeforeDrops(
+                      ComponentHealth health,
+                      ref KillParticleSystem killParticleSystem,
+                      ref bool dropAllItems)
+                  {
+                      ComponentPlayer player = health.m_componentPlayer;
+
+                      if (player?.PlayerData == null)
+                          return;
+
+                      PlayerData data = player.PlayerData;
+
+                      data.ReduceLevelUponDeath = false;
+
+                      deathPoints[data] = player.ComponentBody.Position;
+
+                      if (savedPlayers.ContainsKey(data))
+                      {
+                          dropAllItems = false;
+                          return;
+                      }
+
+                      ComponentInventory inventory =
+                          player.Entity.FindComponent<ComponentInventory>();
+
+                      if (inventory == null)
+                          return;
+
+                      SavedPlayer saved = new SavedPlayer();
+
+                      saved.Level = data.Level;
+                      saved.ActiveSlot = inventory.ActiveSlotIndex;
+                      saved.Values = new int[inventory.SlotsCount];
+                      saved.Counts = new int[inventory.SlotsCount];
+
+                      for (int i = 0; i < inventory.SlotsCount; i++)
+                      {
+                          saved.Values[i] = inventory.GetSlotValue(i);
+                          saved.Counts[i] = inventory.GetSlotCount(i);
+                      }
+
+                      ComponentClothing clothing = player.ComponentClothing;
+
+                      if (clothing != null)
+                      {
+                          foreach (var pair in clothing.m_clothes)
+                          {
+                              saved.Clothes[pair.Key] =
+                                  pair.Value.ToArray();
+                          }
+                      }
+
+                      savedPlayers[data] = saved;
+
+                      dropAllItems = false;
+                  }
+
+                  public override bool OnPlayerSpawned(
+                      PlayerData.SpawnMode spawnMode,
+                      ComponentPlayer player,
+                      Vector3 position)
+                  {
+                      if (player?.PlayerData == null)
+                          return false;
+
+                      PlayerData data = player.PlayerData;
+
+                      data.ReduceLevelUponDeath = false;
+
+                      if (!savedPlayers.TryGetValue(data, out SavedPlayer saved))
+                          return false;
+
+                      ComponentInventory inventory =
+                          player.Entity.FindComponent<ComponentInventory>();
+
+                      if (inventory == null)
+                          return false;
+
+                      if (inventory.SlotsCount != saved.Values.Length)
+                          return false;
+
+                      for (int i = 0; i < inventory.SlotsCount; i++)
+                      {
+                          if (saved.Counts[i] > 0 &&
+                              inventory.GetSlotCapacity(i, saved.Values[i])
+                              < saved.Counts[i])
+                          {
+                              return false;
+                          }
+                      }
+
+                      for (int i = 0; i < inventory.SlotsCount; i++)
+                      {
+                          int current = inventory.GetSlotCount(i);
+
+                          if (current == saved.Counts[i] &&
+                              (current == 0 ||
+                               inventory.GetSlotValue(i) == saved.Values[i]))
+                          {
+                              continue;
+                          }
+
+                          if (current > 0)
+                              inventory.RemoveSlotItems(i, current);
+
+                          if (saved.Counts[i] > 0)
+                          {
+                              inventory.AddSlotItems(
+                                  i,
+                                  saved.Values[i],
+                                  saved.Counts[i]);
+                          }
+                      }
+
+                      if (saved.ActiveSlot >= 0 &&
+                          saved.ActiveSlot < inventory.VisibleSlotsCount)
+                      {
+                          inventory.ActiveSlotIndex = saved.ActiveSlot;
+                      }
+
+                      if (player.ComponentClothing != null)
+                      {
+                          var clothing = player.ComponentClothing;
+
+                          foreach (var key in clothing.m_clothes.Keys.ToArray())
+                          {
+                              if (!saved.Clothes.ContainsKey(key))
+                                  clothing.SetClothes(key, Array.Empty<int>());
+                          }
+
+                          foreach (var pair in saved.Clothes)
+                          {
+                              clothing.SetClothes(pair.Key, pair.Value);
+                          }
+                      }
+
+                      data.Level = saved.Level;
+
+                      savedPlayers.Remove(data);
+
+                      player.ComponentGui?.DisplaySmallMessage(
+                          "SurvivalPlus: Restored inventory and XP",
+                          new Color(80, 255, 130),
+                          false,
+                          false);
+
+                      return false;
+                  }
+
+                  private static Color GetTerrainColor(
+                      Terrain terrain,
+                      int x,
+                      int z)
+                  {
+                      if (terrain.GetChunkAtCell(x, z) == null)
+                          return new Color(31, 36, 43);
+
+                      int height = terrain.GetTopHeight(x, z);
+
+                      if (height < 0 || height > 255)
+                          return new Color(31, 36, 43);
+
+                      int block = terrain.GetCellContents(x, height, z);
+
+                      switch (block)
+                      {
+                          case 0:
+                              return new Color(43, 51, 58);
+
+                          case 2:
+                              return new Color(145, 103, 65);
+
+                          case 3:
+                          case 4:
+                          case 5:
+                              return new Color(143, 148, 153);
+
+                          case 6:
+                              return new Color(220, 197, 130);
+
+                          case 7:
+                              return new Color(237, 213, 150);
+
+                          case 8:
+                              return new Color(102, 174, 70);
+
+                          case 18:
+                              return new Color(47, 137, 224);
+
+                          case 21:
+                          case 22:
+                          case 23:
+                              return new Color(42, 116, 61);
+
+                          case 61:
+                              return new Color(240, 246, 255);
+
+                          case 62:
+                              return new Color(164, 220, 250);
+
+                          case 92:
+                              return new Color(245, 91, 30);
+
+                          default:
+                              int shade = Math.Clamp(
+                                  100 + (height - 64) / 2,
+                                  65,
+                                  175);
+
+                              return new Color(
+                                  shade,
+                                  shade + 18,
+                                  shade - 13);
+                      }
+                  }
+
+                  private static void RefreshMap(
+                      MapCache cache,
+                      Terrain terrain,
+                      Vector3 position)
+                  {
+                      long now = Environment.TickCount64;
+
+                      if (now < cache.NextUpdate)
+                          return;
+
+                      cache.NextUpdate = now + RefreshMs;
+
+                      cache.CenterX = Terrain.ToCell(position.X);
+                      cache.CenterZ = Terrain.ToCell(position.Z);
+
+                      for (int z = -Radius; z <= Radius; z++)
+                      {
+                          for (int x = -Radius; x <= Radius; x++)
+                          {
+                              if (x * x + z * z > Radius * Radius)
+                                  continue;
+
+                              int worldX = cache.CenterX + x * BlockStep;
+                              int worldZ = cache.CenterZ + z * BlockStep;
+
+                              cache.Colors[x + Radius, z + Radius] =
+                                  GetTerrainColor(terrain, worldX, worldZ);
+                          }
+                      }
+                  }
+
+                  private static void DrawMarker(
+                      FlatBatch2D batch,
+                      Vector2 center,
+                      MapCache cache,
+                      Vector3 worldPosition,
+                      float pixel,
+                      Color color)
+                  {
+                      float dx =
+                          (worldPosition.X - cache.CenterX) / BlockStep;
+
+                      float dz =
+                          (worldPosition.Z - cache.CenterZ) / BlockStep;
+
+                      if (dx * dx + dz * dz > Radius * Radius)
+                          return;
+
+                      Vector2 point = center +
+                          new Vector2(dx * pixel, dz * pixel);
+
+                      float size = pixel * 1.25f;
+
+                      batch.QueueQuad(
+                          point - new Vector2(size, size),
+                          point + new Vector2(size, size),
+                          0f,
+                          color);
+                  }
+
+                  public override void GuiDraw(
+                      ComponentGui gui,
+                      Camera camera,
+                      int drawOrder)
+                  {
+                      ComponentPlayer player = gui.m_componentPlayer;
+
+                      if (player?.PlayerData == null ||
+                          camera == null ||
+                          camera.GameWidget != player.GameWidget)
+                      {
+                          return;
+                      }
+
+                      if (gui.ModalPanelWidget != null)
+                          return;
+
+                      Terrain terrain = gui.m_subsystemTerrain?.Terrain;
+
+                      if (terrain == null)
+                          return;
+
+                      PlayerData data = player.PlayerData;
+
+                      if (!maps.TryGetValue(data, out MapCache cache))
+                      {
+                          cache = new MapCache();
+                          maps[data] = cache;
+                      }
+
+                      Vector3 pos = player.ComponentBody.Position;
+
+                      RefreshMap(cache, terrain, pos);
+
+                      Vector2 screen = camera.ViewportSize;
+
+                      float size = Math.Min(screen.X, screen.Y) * 0.24f;
+                      float pixel = size / (Radius * 2 + 1);
+
+                      Vector2 center = new Vector2(
+                          screen.X - size * 0.5f - 24f,
+                          size * 0.5f + 24f);
+
+                      FlatBatch2D batch = renderer.FlatBatch();
+
+                      for (int z = -Radius; z <= Radius; z++)
+                      {
+                          for (int x = -Radius; x <= Radius; x++)
+                          {
+                              int distance = x * x + z * z;
+
+                              if (distance > Radius * Radius)
+                                  continue;
+
+                              Color color =
+                                  cache.Colors[x + Radius, z + Radius];
+
+                              if (distance >= (Radius - 1) * (Radius - 1))
+                                  color = new Color(26, 32, 39);
+
+                              Vector2 point = center +
+                                  new Vector2(
+                                      (x - 0.5f) * pixel,
+                                      (z - 0.5f) * pixel);
+
+                              batch.QueueQuad(
+                                  point,
+                                  point + new Vector2(
+                                      pixel + 0.25f,
+                                      pixel + 0.25f),
+                                  0f,
+                                  color);
+                          }
+                      }
+
+                      DrawMarker(
+                          batch,
+                          center,
+                          cache,
+                          data.SpawnPosition,
+                          pixel,
+                          new Color(255, 217, 52));
+
+                      if (deathPoints.TryGetValue(data, out Vector3 death))
+                      {
+                          DrawMarker(
+                              batch,
+                              center,
+                              cache,
+                              death,
+                              pixel,
+                              new Color(255, 54, 54));
+                      }
+
+                      Vector3 view = camera.ViewDirection;
+
+                      float length = MathF.Sqrt(
+                          view.X * view.X +
+                          view.Z * view.Z);
+
+                      Vector2 direction = length > 0.001f
+                          ? new Vector2(view.X / length, view.Z / length)
+                          : new Vector2(0f, -1f);
+
+                      Vector2 right = new Vector2(
+                          -direction.Y,
+                          direction.X);
+
+                      float arrow = pixel * 2.5f;
+
+                      Vector2 markerCenter = center + new Vector2(
+                          (pos.X - cache.CenterX) / BlockStep * pixel,
+                          (pos.Z - cache.CenterZ) / BlockStep * pixel);
+
+                      batch.QueueTriangle(
+                          markerCenter + direction * arrow,
+                          markerCenter - direction * arrow * 0.65f
+                              + right * arrow * 0.6f,
+                          markerCenter - direction * arrow * 0.65f
+                              - right * arrow * 0.6f,
+                          0f,
+                          new Color(255, 255, 255));
+
+                      renderer.Flush();
+                  }
+
+                  public override void OnProjectDisposed()
+                  {
+                      savedPlayers.Clear();
+                      deathPoints.Clear();
+                      maps.Clear();
+                  }
+              }
+          }
+          EOF
+
+      - name: Compile SurvivalPlus DLL
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package SurvivalPlus.scmod
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+          zip -9 ../output/SurvivalPlus.scmod \
+            modinfo.json SurvivalPlus.dll
+          cd ..
+
+          unzip -t output/SurvivalPlus.scmod
+
+          echo "## SurvivalPlus v0.1.0" >> "$GITHUB_STEP_SUMMARY"
+          echo "Build completed." >> "$GITHUB_STEP_SUMMARY"
+          echo "Target API: 1.8.1.2" >> "$GITHUB_STEP_SUMMARY"
+          echo "Runtime testing required." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload SurvivalPlus Mod
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-v0.1.0
+          path: output/SurvivalPlus.scmod
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save source code
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Source
+          path: |
+            SurvivalPlus/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
