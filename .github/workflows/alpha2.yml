@@ -1,0 +1,707 @@
+name: SurvivalPlus v0.2 Alpha 2
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Load previous versions
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Import Alpha 1 and original source
+        run: |
+          mkdir -p SurvivalPlus package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import textwrap
+          import json
+
+          base = Path(
+              ".github/workflows/build.yml"
+          ).read_text(encoding="utf-8")
+
+          alpha = Path(
+              ".github/workflows/alpha1.yml"
+          ).read_text(encoding="utf-8")
+
+          def extract(source, filename):
+              pattern = (
+                  r"cat\s*>\s*" +
+                  re.escape(filename) +
+                  r"\s*<<\s*['\"]?EOF['\"]?[ \t]*\n"
+                  r"(.*?)^[ \t]*EOF[ \t]*$"
+              )
+
+              match = re.search(
+                  pattern,
+                  source,
+                  re.MULTILINE | re.DOTALL
+              )
+
+              if not match:
+                  raise RuntimeError(
+                      "Missing source: " + filename
+                  )
+
+              return textwrap.dedent(match.group(1))
+
+          def replace_once(source, before, after):
+              if source.count(before) != 1:
+                  raise RuntimeError(
+                      "Unexpected source layout: " + before
+                  )
+              return source.replace(before, after, 1)
+
+          loader = extract(
+              base,
+              "SurvivalPlus/SurvivalPlusLoader.cs"
+          )
+
+          features = extract(
+              alpha,
+              "SurvivalPlus/AlphaFeatures.cs"
+          )
+
+          project = extract(
+              base,
+              "SurvivalPlus/SurvivalPlus.csproj"
+          )
+
+          info = json.loads(
+              extract(base, "package/modinfo.json")
+          )
+
+          loader = replace_once(
+              loader,
+              "public sealed class SurvivalPlusLoader",
+              "public sealed partial class SurvivalPlusLoader"
+          )
+
+          hook = (
+              'ModsManager.RegisterHook('
+              '"DeadBeforeDrops", this);'
+          )
+
+          loader = replace_once(
+              loader,
+              hook,
+              hook +
+              "\n            RegisterAlphaHooks();" +
+              "\n            RegisterControlHooks();"
+          )
+
+          loader = replace_once(
+              loader,
+              "maps.Clear();",
+              "maps.Clear();\n            CleanupControls();"
+          )
+
+          pattern = (
+              r"if\s*\(\s*"
+              r"!player\.ComponentBody\.IsCrouching\s*&&\s*"
+              r"!player\.ComponentBody\.IsSneaking\s*\)"
+              r"\s*\{\s*return;\s*\}"
+          )
+
+          features, count = re.subn(
+              pattern,
+              "if (!IsVeinEnabled(player))\n"
+              "            {\n"
+              "                return;\n"
+              "            }",
+              features,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError(
+                  "Cannot replace crouch activation"
+              )
+
+          features = replace_once(
+              features,
+              "originalStackSizes.Clear();",
+              "originalStackSizes.Clear();"
+              "\n            CleanupControls();"
+          )
+
+          project = replace_once(
+              project,
+              "<Version>0.1.0</Version>",
+              "<Version>0.2.0-alpha.2</Version>"
+          )
+
+          info["Version"] = "0.2.0.2"
+          info["Name"] = "SurvivalPlus"
+          info["Description"] = (
+              "Alpha 2 - Touch Controls, Crosshair, "
+              "Jump Button, Vein Miner 16, Stack 999, "
+              "Keep Inventory, XP and Mini Map"
+          )
+
+          files = {
+              "SurvivalPlus/SurvivalPlusLoader.cs": loader,
+              "SurvivalPlus/AlphaFeatures.cs": features,
+              "SurvivalPlus/SurvivalPlus.csproj": project,
+              "package/modinfo.json": json.dumps(
+                  info, indent=2
+              )
+          }
+
+          for filename, content in files.items():
+              Path(filename).write_text(
+                  content,
+                  encoding="utf-8"
+              )
+
+          print("Original source imported")
+          print("Alpha 1 features imported")
+          print("Crouch activation replaced")
+          print("Ready for Alpha 2")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create Android touch controls
+        run: |
+          cat > SurvivalPlus/TouchControls.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class TouchControls
+                  {
+                      public ComponentPlayer Player;
+
+                      public BitmapButtonWidget JumpButton;
+
+                      public BitmapButtonWidget VeinButton;
+
+                      public bool VeinEnabled;
+
+                      public bool JumpQueued;
+
+                      public ContainerWidget Parent;
+
+                      public void Remove()
+                      {
+                          if (JumpButton != null &&
+                              JumpButton.ParentWidget != null)
+                          {
+                              JumpButton.ParentWidget
+                                  .RemoveChildren(JumpButton);
+                          }
+
+                          if (VeinButton != null &&
+                              VeinButton.ParentWidget != null)
+                          {
+                              VeinButton.ParentWidget
+                                  .RemoveChildren(VeinButton);
+                          }
+
+                          JumpButton = null;
+                          VeinButton = null;
+                          Parent = null;
+                          Player = null;
+                          JumpQueued = false;
+                      }
+                  }
+
+                  private readonly Dictionary<PlayerData, TouchControls>
+                      touchControls =
+                          new Dictionary<PlayerData, TouchControls>();
+
+                  private bool savedControlMode;
+
+                  private LookControlMode previousLookMode;
+
+                  private void RegisterControlHooks()
+                  {
+                      ModsManager.RegisterHook(
+                          "GuiUpdate", this);
+
+                      ModsManager.RegisterHook(
+                          "UpdateInput", this);
+
+                      ModsManager.RegisterHook(
+                          "AfterWidgetUpdate", this);
+                  }
+
+                  private void EnableSplitTouch()
+                  {
+                      if (!savedControlMode)
+                      {
+                          previousLookMode =
+                              SettingsManager.LookControlMode;
+
+                          savedControlMode = true;
+
+                          SettingsManager.LookControlMode =
+                              LookControlMode.SplitTouch;
+                      }
+                  }
+
+                  private bool IsVeinEnabled(
+                      ComponentPlayer player)
+                  {
+                      if (player?.PlayerData == null)
+                          return false;
+
+                      return touchControls.TryGetValue(
+                          player.PlayerData,
+                          out TouchControls controls)
+                          && controls.VeinEnabled;
+                  }
+
+                  private static BitmapButtonWidget CreateButton(
+                      string name,
+                      string text,
+                      float width,
+                      float height,
+                      float horizontalMargin,
+                      float verticalMargin,
+                      WidgetAlignment verticalAlignment)
+                  {
+                      BitmapButtonWidget button =
+                          new BitmapButtonWidget();
+
+                      button.Name = name;
+
+                      button.Text = text;
+
+                      button.Size = new Vector2(
+                          width,
+                          height);
+
+                      button.HorizontalAlignment =
+                          WidgetAlignment.Far;
+
+                      button.VerticalAlignment =
+                          verticalAlignment;
+
+                      button.Margin = new Vector2(
+                          horizontalMargin,
+                          verticalMargin);
+
+                      button.IsAutoCheckingEnabled = false;
+
+                      button.IsHitTestVisible = true;
+
+                      button.IsVisible = true;
+
+                      button.IsEnabled = true;
+
+                      button.FontScale = 0.75f;
+
+                      button.Color = new Color(
+                          230, 238, 255);
+
+                      return button;
+                  }
+
+                  private TouchControls CreateControls(
+                      ComponentPlayer player,
+                      bool previousVeinState)
+                  {
+                      ContainerWidget parent =
+                          player.GuiWidget;
+
+                      if (parent == null)
+                          return null;
+
+                      TouchControls controls =
+                          new TouchControls();
+
+                      controls.Player = player;
+                      controls.Parent = parent;
+                      controls.VeinEnabled = previousVeinState;
+
+                      controls.JumpButton = CreateButton(
+                          "SurvivalPlusJump",
+                          "JUMP",
+                          100f,
+                          82f,
+                          32f,
+                          145f,
+                          WidgetAlignment.Far);
+
+                      controls.VeinButton = CreateButton(
+                          "SurvivalPlusVein",
+                          "VM OFF",
+                          112f,
+                          52f,
+                          24f,
+                          210f,
+                          WidgetAlignment.Near);
+
+                      parent.AddChildren(
+                          controls.JumpButton);
+
+                      parent.AddChildren(
+                          controls.VeinButton);
+
+                      UpdateVeinButton(controls);
+
+                      return controls;
+                  }
+
+                  private static void UpdateVeinButton(
+                      TouchControls controls)
+                  {
+                      if (controls.VeinButton == null)
+                          return;
+
+                      controls.VeinButton.Text =
+                          controls.VeinEnabled
+                          ? "VM ON"
+                          : "VM OFF";
+
+                      controls.VeinButton.Color =
+                          controls.VeinEnabled
+                          ? new Color(90, 255, 130)
+                          : new Color(215, 220, 230);
+                  }
+
+                  private static bool CanUseControls(
+                      ComponentGui gui,
+                      ComponentPlayer player)
+                  {
+                      if (gui == null ||
+                          player == null ||
+                          player.PlayerData == null)
+                      {
+                          return false;
+                      }
+
+                      if (player.ComponentHealth == null ||
+                          player.ComponentHealth.Health <= 0f)
+                      {
+                          return false;
+                      }
+
+                      if (gui.ModalPanelWidget != null)
+                          return false;
+
+                      if (gui.IsGameMenuDialogVisible())
+                          return false;
+
+                      if (!player.PlayerData.IsReadyForPlaying)
+                          return false;
+
+                      if (player.ComponentInput == null ||
+                          !player.ComponentInput.AllowHandleInput)
+                      {
+                          return false;
+                      }
+
+                      if (player.GameWidget?.ActiveCamera == null ||
+                          !player.GameWidget.ActiveCamera
+                              .IsEntityControlEnabled)
+                      {
+                          return false;
+                      }
+
+                      return true;
+                  }
+
+                  public override void GuiUpdate(
+                      ComponentGui gui)
+                  {
+                      ComponentPlayer player =
+                          gui?.m_componentPlayer;
+
+                      if (player?.PlayerData == null)
+                          return;
+
+                      if (player.GuiWidget == null)
+                          return;
+
+                      if (player.ComponentInput == null)
+                          return;
+
+                      EnableSplitTouch();
+
+                      PlayerData data = player.PlayerData;
+
+                      bool found = touchControls.TryGetValue(
+                          data,
+                          out TouchControls controls);
+
+                      if (!found ||
+                          controls.Player != player ||
+                          controls.Parent != player.GuiWidget)
+                      {
+                          bool previousVeinState =
+                              found && controls.VeinEnabled;
+
+                          if (found)
+                          {
+                              controls.Remove();
+                              touchControls.Remove(data);
+                          }
+
+                          controls = CreateControls(
+                              player,
+                              previousVeinState);
+
+                          if (controls == null)
+                              return;
+
+                          touchControls[data] = controls;
+                      }
+
+                      bool visible =
+                          CanUseControls(gui, player) &&
+                          gui.ShowTouchWidget;
+
+                      controls.JumpButton.IsVisible = visible;
+                      controls.VeinButton.IsVisible = visible;
+
+                      if (!visible)
+                      {
+                          controls.JumpQueued = false;
+                          return;
+                      }
+
+                      if (controls.JumpButton.IsClicked)
+                      {
+                          controls.JumpQueued = true;
+                      }
+
+                      if (controls.VeinButton.IsClicked)
+                      {
+                          controls.VeinEnabled =
+                              !controls.VeinEnabled;
+
+                          UpdateVeinButton(controls);
+
+                          gui.DisplaySmallMessage(
+                              controls.VeinEnabled
+                              ? "Vein Miner ON - 16 blocks"
+                              : "Vein Miner OFF",
+                              controls.VeinEnabled
+                              ? new Color(90, 255, 130)
+                              : new Color(235, 235, 235),
+                              false,
+                              false);
+                      }
+                  }
+
+                  public override void UpdateInput(
+                      ComponentInput input,
+                      WidgetInput widgetInput)
+                  {
+                      ComponentPlayer player =
+                          input?.m_componentPlayer;
+
+                      if (player?.PlayerData == null)
+                          return;
+
+                      if (!touchControls.TryGetValue(
+                          player.PlayerData,
+                          out TouchControls controls))
+                      {
+                          return;
+                      }
+
+                      if (controls.Player != player)
+                          return;
+
+                      if (!CanUseControls(
+                          player.ComponentGui,
+                          player))
+                      {
+                          controls.JumpQueued = false;
+                          return;
+                      }
+
+                      if (controls.JumpQueued)
+                      {
+                          input.m_playerInput.Jump = true;
+                          controls.JumpQueued = false;
+                      }
+                  }
+
+                  public override void AfterWidgetUpdate(
+                      Widget widget)
+                  {
+                      if (touchControls.Count == 0)
+                          return;
+
+                      if (!(widget is MoveRoseWidget) &&
+                          !(widget is TouchInputWidget))
+                      {
+                          return;
+                      }
+
+                      foreach (var pair in touchControls)
+                      {
+                          TouchControls controls = pair.Value;
+
+                          ComponentGui gui =
+                              controls.Player?.ComponentGui;
+
+                          if (gui == null ||
+                              controls.JumpButton == null ||
+                              !controls.JumpButton.IsVisible)
+                          {
+                              continue;
+                          }
+
+                          if (widget == gui.MoveRoseWidget)
+                          {
+                              gui.MoveRoseWidget.m_jump = false;
+                          }
+
+                          if (widget == gui.MoveWidget &&
+                              gui.MoveWidget.m_touchInput.HasValue)
+                          {
+                              var touch =
+                                  gui.MoveWidget.m_touchInput.Value;
+
+                              if (touch.InputType ==
+                                  TouchInputType.Tap)
+                              {
+                                  gui.MoveWidget.m_touchInput = null;
+                              }
+                          }
+                      }
+                  }
+
+                  private void CleanupControls()
+                  {
+                      foreach (var pair in touchControls)
+                      {
+                          pair.Value.Remove();
+                      }
+
+                      touchControls.Clear();
+
+                      if (savedControlMode)
+                      {
+                          if (SettingsManager.LookControlMode ==
+                              LookControlMode.SplitTouch)
+                          {
+                              SettingsManager.LookControlMode =
+                                  previousLookMode;
+                          }
+
+                          savedControlMode = false;
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Validate Alpha 2 source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = "\n".join(
+              file.read_text(encoding="utf-8")
+              for file in Path("SurvivalPlus").glob("*.cs")
+          )
+
+          checks = {
+              "Stack 999": "MaxStackSize = 999",
+              "Vein Miner 16": "MaxVeinBlocks = 16",
+              "Jump button": "SurvivalPlusJump",
+              "Vein button": "SurvivalPlusVein",
+              "Crosshair": "LookControlMode.SplitTouch",
+              "Keep inventory": "DeadBeforeDrops",
+              "Keep XP": "ReduceLevelUponDeath",
+              "Mini Map": "RefreshMap"
+          }
+
+          for feature, token in checks.items():
+              if token not in source:
+                  raise RuntimeError(
+                      "Missing feature: " + feature
+                  )
+              print("Source found:", feature)
+
+          print("Source validation completed")
+          PY
+
+      - name: Compile SurvivalPlus Alpha 2
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package SurvivalPlus Alpha 2
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-v0.2-Alpha2.scmod \
+            modinfo.json \
+            SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-v0.2-Alpha2.scmod
+
+          echo "## SurvivalPlus v0.2 Alpha 2" >> "$GITHUB_STEP_SUMMARY"
+          echo "- API 1.8.1.2" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Stack 999" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Vein Miner 16" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Dedicated VM toggle" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Right jump button" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Split Touch crosshair" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Keep Inventory and XP" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Mini Map" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Runtime testing required" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download SurvivalPlus Alpha 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-v0.2-Alpha2
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Download Alpha 2 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha2-Source
+          path: |
+            SurvivalPlus/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 30
