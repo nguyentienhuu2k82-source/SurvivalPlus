@@ -1,0 +1,60 @@
+name: SurvivalPlus API Inspector
+
+on:
+  push:
+    paths:
+      - '.github/workflows/inspect.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install tools
+        run: |
+          dotnet tool install --tool-path ./tools ilspycmd --version 9.1.0.7988
+          dotnet new classlib -n Inspector -f net8.0
+          dotnet nuget add source https://nuget.fury.io/survivalcraftapi --name SCAPI
+
+      - name: Download API
+        run: |
+          dotnet add Inspector/Inspector.csproj package SurvivalcraftAPI.Survivalcraft --version 1.8.1.2 --no-restore
+          dotnet restore Inspector/Inspector.csproj
+
+      - name: Inspect API
+        run: |
+          mkdir -p report
+          find ~/.nuget/packages/survivalcraftapi.* \
+            -iname "*.dll" > report/libraries.txt
+
+          cat report/libraries.txt
+
+          while IFS= read -r dll; do
+            ./tools/ilspycmd -l c "$dll" \
+              >> report/classes.txt || true
+          done < report/libraries.txt
+
+          grep -Ei 'ModLoader|ComponentHealth|ComponentLevel|ComponentInventory|ComponentPlayer|PlayerData|SubsystemTerrain|ComponentGui|ComponentClothing' \
+            report/classes.txt > report/important.txt || true
+
+          echo "=== SURVIVALPLUS API ==="
+          cat report/important.txt
+
+          echo "## SurvivalPlus API Report" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat report/important.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save report
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-API
+          path: report/
