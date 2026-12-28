@@ -1,0 +1,357 @@
+name: SurvivalPlus 0.2 Development
+
+on:
+  push:
+    paths:
+      - '.github/workflows/project.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  development:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Install development tools
+        run: |
+          dotnet tool install --tool-path ./tools \
+            ilspycmd --version 9.1.0.7988
+
+          dotnet new classlib -n SDK -f net9.0
+
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet add SDK/SDK.csproj package \
+            SurvivalcraftAPI.Survivalcraft \
+            --version 1.8.1.2 --no-restore
+
+          dotnet restore SDK/SDK.csproj
+
+      - name: Generate development reference
+        run: |
+          mkdir -p report
+
+          python3 - <<'PY'
+          import subprocess
+          import pathlib
+          import re
+
+          root = pathlib.Path.home() / ".nuget/packages"
+          output = pathlib.Path("report")
+          tool = "./tools/ilspycmd"
+
+          groups = {
+              "Inventory": [
+                  "Block",
+                  "BlocksManager",
+                  "ComponentInventory",
+                  "ComponentInventoryBase",
+                  "ComponentChest",
+                  "ComponentCraftingTable",
+                  "ComponentMiner",
+                  "IInventory",
+                  "SubsystemPickables",
+                  "Pickable",
+                  "BlockDropValue",
+                  "TerrainRaycastResult",
+                  "CellFace",
+                  "SubsystemTerrain",
+                  "SubsystemBlockBehaviors"
+              ],
+              "Controls": [
+                  "ComponentInput",
+                  "PlayerInput",
+                  "ComponentAimingSights",
+                  "ComponentLocomotion",
+                  "ComponentPlayer",
+                  "MoveRoseWidget",
+                  "TouchInputWidget",
+                  "WidgetInput",
+                  "ButtonWidget",
+                  "BitmapButtonWidget",
+                  "ComponentGui",
+                  "CanvasWidget",
+                  "ContainerWidget",
+                  "LabelWidget",
+                  "Widget",
+                  "ViewWidget",
+                  "GameWidget",
+                  "SettingsManager"
+              ],
+              "Map": [
+                  "ComponentCreature",
+                  "ComponentBody",
+                  "ComponentHealth",
+                  "ComponentChaseBehavior",
+                  "SubsystemBodies",
+                  "SubsystemTimeOfDay",
+                  "SubsystemPlayers",
+                  "SubsystemGameInfo",
+                  "CreatureCategory",
+                  "PlayerData",
+                  "Terrain",
+                  "Camera",
+                  "Project",
+                  "Entity",
+                  "PrimitivesRenderer2D",
+                  "FlatBatch2D",
+                  "FontBatch2D",
+                  "BitmapFont"
+              ],
+              "System": [
+                  "ModsManager",
+                  "ModEntity",
+                  "ModLoader",
+                  "Storage",
+                  "SubsystemUpdate",
+                  "SubsystemTime",
+                  "ValuesDictionary"
+              ]
+          }
+
+          wanted = {
+              name
+              for names in groups.values()
+              for name in names
+          }
+
+          found = {}
+
+          dlls = sorted(
+              root.glob("survivalcraftapi.*/**/*.dll")
+          )
+
+          for dll in dlls:
+              for kind in ["c", "i", "s", "e"]:
+                  result = subprocess.run(
+                      [tool, "-l", kind, str(dll)],
+                      capture_output=True,
+                      text=True
+                  )
+
+                  for line in result.stdout.splitlines():
+                      parts = line.strip().split()
+
+                      if len(parts) < 2:
+                          continue
+
+                      fullname = parts[-1]
+                      short = fullname.split(".")[-1]
+
+                      if short in wanted:
+                          found.setdefault(
+                              short,
+                              (str(dll), fullname)
+                          )
+
+          cache = {}
+
+          def read_type(name):
+              if name in cache:
+                  return cache[name]
+
+              if name not in found:
+                  return ""
+
+              dll, fullname = found[name]
+
+              result = subprocess.run(
+                  [tool, "-t", fullname, dll],
+                  capture_output=True,
+                  text=True
+              )
+
+              if result.returncode != 0:
+                  return ""
+
+              cache[name] = result.stdout
+              return result.stdout
+
+          with open(
+              output / "SurvivalPlus-SDK.txt",
+              "w",
+              encoding="utf-8"
+          ) as report:
+
+              report.write(
+                  "SURVIVALPLUS 0.2 DEVELOPMENT SDK\n"
+              )
+
+              report.write(
+                  "Target API: 1.8.1.2\n"
+              )
+
+              for group, names in groups.items():
+                  report.write(
+                      "\n\n######## " + group + " ########\n"
+                  )
+
+                  for name in names:
+                      print("Reading", name, flush=True)
+
+                      source = read_type(name)
+
+                      report.write(
+                          "\n===== " + name + " =====\n"
+                      )
+
+                      if not source:
+                          report.write("NOT FOUND\n")
+                          continue
+
+                      report.write(
+                          "TYPE: " + found[name][1] + "\n"
+                      )
+
+                      for line in source.splitlines():
+                          text = line.strip()
+
+                          if re.match(
+                              r"^(public|protected)\s+",
+                              text
+                          ):
+                              report.write(text + "\n")
+
+                      if name == "CreatureCategory":
+                          report.write(source + "\n")
+
+          targets = {
+              "Block": [
+                  "MaxStacking",
+                  "GetMaxStacking",
+                  "GetDropValues",
+                  "GetDamage",
+                  "GetDurability"
+              ],
+              "ComponentInventory": [
+                  "GetSlotCapacity"
+              ],
+              "ComponentInventoryBase": [
+                  "GetSlotCapacity",
+                  "AddSlotItems",
+                  "AcquireItems"
+              ],
+              "ComponentMiner": [
+                  "OnBlockDug",
+                  "DamageActiveTool",
+                  "DestroyCell"
+              ],
+              "ComponentInput": [
+                  "Jump",
+                  "Dig",
+                  "Interact",
+                  "Crosshair"
+              ],
+              "MoveRoseWidget": [
+                  "Jump"
+              ],
+              "ComponentAimingSights": [
+                  "IsCrosshairVisible"
+              ],
+              "SubsystemTerrain": [
+                  "DestroyCell"
+              ],
+              "ComponentGui": [
+                  "MoveRoseWidget",
+                  "JumpButton"
+              ]
+          }
+
+          with open(
+              output / "SurvivalPlus-Details.txt",
+              "w",
+              encoding="utf-8"
+          ) as details:
+
+              for name, keys in targets.items():
+                  source = read_type(name)
+                  lines = source.splitlines()
+
+                  details.write(
+                      "\n===== " + name + " =====\n"
+                  )
+
+                  selected = set()
+
+                  for i, line in enumerate(lines):
+                      if any(key in line for key in keys):
+                          start = max(0, i - 10)
+                          end = min(len(lines), i + 18)
+
+                          selected.update(range(start, end))
+
+                  previous = -2
+
+                  for i in sorted(selected):
+                      if i != previous + 1:
+                          details.write("\n---\n")
+
+                      details.write(
+                          str(i + 1) + ": " + lines[i] + "\n"
+                      )
+
+                      previous = i
+
+          combined = output / "SurvivalPlus-Development.txt"
+
+          combined.write_text(
+              (output / "SurvivalPlus-SDK.txt").read_text()
+              + "\n\n"
+              + (output / "SurvivalPlus-Details.txt").read_text(),
+              encoding="utf-8"
+          )
+
+          print("Types found:", len(found))
+          print("Types read:", len(cache))
+          print("Missing:", sorted(wanted - set(cache)))
+
+          essentials = [
+              "Block",
+              "ComponentMiner",
+              "ComponentInput",
+              "ComponentInventory"
+          ]
+
+          missing = [
+              name for name in essentials
+              if name not in cache
+          ]
+
+          if missing:
+              print("Missing essential types:", missing)
+
+          if not cache:
+              raise RuntimeError("No API types extracted")
+          PY
+
+      - name: Create project summary
+        run: |
+          echo "## SurvivalPlus v0.2.0" >> "$GITHUB_STEP_SUMMARY"
+          echo "Development reference generated." >> "$GITHUB_STEP_SUMMARY"
+          echo "- Vein Miner: 16 blocks" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Maximum stack: 999" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android touch controls" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Advanced Mini Map" >> "$GITHUB_STEP_SUMMARY"
+
+          wc -l report/*.txt
+
+      - name: Download SurvivalPlus Development
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Development
+          path: report/*.txt
+          if-no-files-found: error
+          retention-days: 30
