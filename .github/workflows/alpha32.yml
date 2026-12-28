@@ -1,0 +1,605 @@
+name: SurvivalPlus Alpha 3.2 Dev 1
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha32.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Find Alpha 3.1 source
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          RUN_ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha31.yml/runs?branch=main&status=success&per_page=30" \
+            --jq '.workflow_runs[0].id // empty')
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Alpha 3.1 source not found"
+            exit 1
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Using Alpha 3.1 run: $RUN_ID"
+
+      - name: Download Alpha 3.1 source
+        uses: actions/download-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha31-Source
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          path: previous
+
+      - name: Prepare Alpha 3.2
+        run: |
+          mkdir -p SurvivalPlus package output report
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import shutil
+          import re
+
+          root = Path("previous")
+
+          required = [
+              "SurvivalPlusLoader.cs",
+              "AlphaFeatures.cs",
+              "TouchControls.cs",
+              "AdvancedMap.cs",
+              "CleanUI.cs",
+              "SurvivalPlus.csproj",
+              "modinfo.json"
+          ]
+
+          for name in required:
+              files = list(root.rglob(name))
+
+              if len(files) != 1:
+                  raise RuntimeError(
+                      "Missing or duplicate: " + name
+                  )
+
+              folder = (
+                  "package"
+                  if name == "modinfo.json"
+                  else "SurvivalPlus"
+              )
+
+              shutil.copyfile(
+                  files[0],
+                  Path(folder) / name
+              )
+
+              print("Imported:", name)
+
+          def replace_once(text, old, new):
+              if text.count(old) != 1:
+                  raise RuntimeError(
+                      "Unexpected source: " + old
+                  )
+
+              return text.replace(old, new, 1)
+
+          features = Path(
+              "SurvivalPlus/AlphaFeatures.cs"
+          )
+
+          cs = features.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "MaxVeinBlocks = 16",
+              "MaxVeinBlocks = 30"
+          )
+
+          start = cs.index(
+              "private static bool IsVeinMineable("
+          )
+
+          end = cs.index(
+              "private static int GetAllowedExtraBlocks(",
+              start
+          )
+
+          universal = """
+                  private static bool IsVeinMineable(
+                      Block block)
+                  {
+                      if (block == null)
+                          return false;
+
+                      if (block is FluidBlock)
+                          return false;
+
+                      if (block.IsNonDuplicable ||
+                          block.IsEditable ||
+                          block.DefaultIsInteractive)
+                      {
+                          return false;
+                      }
+
+                      if (block.BlockIndex == 0)
+                          return false;
+
+                      string name = block.GetType().Name;
+
+                      string[] protectedTypes =
+                      {
+                          "Chest",
+                          "Furnace",
+                          "Dispenser",
+                          "CraftingTable",
+                          "Furniture",
+                          "Bedrock",
+                          "Boundary",
+                          "Sign",
+                          "MemoryBank",
+                          "TruthTable",
+                          "ElectricElement",
+                          "CommandBlock"
+                      };
+
+                      foreach (string type in protectedTypes)
+                      {
+                          if (name.IndexOf(
+                              type,
+                              StringComparison.OrdinalIgnoreCase)
+                              >= 0)
+                          {
+                              return false;
+                          }
+                      }
+
+                      return true;
+                  }
+
+                  """
+
+          cs = cs[:start] + universal + cs[end:]
+
+          start = cs.index(
+              "private static int GetAllowedExtraBlocks("
+          )
+
+          end = cs.index(
+              "private static bool WithinRadius(",
+              start
+          )
+
+          durability = """
+                  private static int GetAllowedExtraBlocks(
+                      ComponentMiner miner,
+                      int toolValue,
+                      int initialDamage)
+                  {
+                      int allowed = MaxVeinBlocks - 1;
+
+                      if (toolValue == 0)
+                          return allowed;
+
+                      int id = Terrain.ExtractContents(
+                          toolValue);
+
+                      Block tool = BlocksManager.Blocks[id];
+
+                      if (tool == null)
+                          return 0;
+
+                      int durability =
+                          tool.GetDurability(toolValue);
+
+                      if (durability < 0)
+                          return allowed;
+
+                      int damage =
+                          tool.GetDamage(toolValue);
+
+                      int remaining =
+                          durability -
+                          damage -
+                          Math.Max(0, initialDamage);
+
+                      return Math.Clamp(
+                          remaining,
+                          0,
+                          allowed);
+                  }
+
+                  """
+
+          cs = cs[:start] + durability + cs[end:]
+
+          cs = replace_once(
+              cs,
+              '"/16 blocks"',
+              '"/30 blocks"'
+          )
+
+          cs = cs.replace(
+              '"Vein Miner: Low durability"',
+              '"Vein Miner: Tool exhausted"'
+          )
+
+          old = (
+              "if (targetBlock.GetRequiredToolLevel("
+          )
+
+          new = """
+                              if (Terrain.ExtractData(value) !=
+                                  Terrain.ExtractData(cellValue))
+                              {
+                                  continue;
+                              }
+
+                              if (targetBlock.GetRequiredToolLevel("""
+
+          cs = replace_once(cs, old, new)
+
+          features.write_text(cs, encoding="utf-8")
+
+          controls = Path(
+              "SurvivalPlus/TouchControls.cs"
+          )
+
+          cs = controls.read_text(encoding="utf-8")
+
+          cs = cs.replace(
+              "Vein Miner ON - 16 blocks",
+              "Vein Miner ON - 30 blocks"
+          )
+
+          controls.write_text(cs, encoding="utf-8")
+
+          project = Path(
+              "SurvivalPlus/SurvivalPlus.csproj"
+          )
+
+          cs = project.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "0.2.0-alpha.3.1",
+              "0.2.0-alpha.3.2.1"
+          )
+
+          project.write_text(cs, encoding="utf-8")
+
+          infofile = Path("package/modinfo.json")
+
+          info = json.loads(
+              infofile.read_text(encoding="utf-8")
+          )
+
+          info["Version"] = "0.2.0.32"
+
+          info["Description"] = (
+              "Alpha 3.2 Dev1 - Universal Vein Miner 30, "
+              "No durability reserve, Stack 999, "
+              "Clean UI, Advanced Mini Map, "
+              "Keep Inventory and XP"
+          )
+
+          infofile.write_text(
+              json.dumps(info, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Vein Miner limit: 30")
+          print("Fixed whitelist removed")
+          print("Durability reserve removed")
+          print("Alpha 3.1 UI preserved")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Compile Alpha 3.2 Dev1
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package Alpha 3.2 Dev1
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha3.2-Dev1.scmod \
+            modinfo.json SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha3.2-Dev1.scmod
+
+      - name: Download Alpha 3.2 Dev1
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha32-Dev1
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save Alpha 3.2 source
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha32-Source
+          path: |
+            SurvivalPlus/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Install API reference tools
+        run: |
+          dotnet tool install --tool-path ./tools \
+            ilspycmd --version 9.1.0.7988
+
+      - name: Generate map development reference
+        run: |
+          mkdir -p report
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import re
+
+          tool = "./tools/ilspycmd"
+
+          root = Path.home() / ".nuget/packages"
+
+          wanted = {
+              "BlocksManager",
+              "Block",
+              "ComponentMiner",
+              "ComponentInventoryBase",
+              "ComponentBlockEntity",
+              "SubsystemBlockEntities",
+              "ComponentGui",
+              "ComponentInput",
+              "ComponentPlayer",
+              "SubsystemGameInfo",
+              "SubsystemTerrain",
+              "WorldSettings",
+              "WorldInfo",
+              "GameManager",
+              "TerrainChunk",
+              "TerrainChunkState",
+              "Dialog",
+              "DialogsManager",
+              "TextBoxDialog",
+              "TextBoxWidget",
+              "MessageDialog",
+              "ListSelectionDialog",
+              "TouchInput",
+              "TouchInputType",
+              "TouchLocation",
+              "WidgetInput",
+              "WidgetAlignment",
+              "ClickableWidget",
+              "RectangleWidget",
+              "BitmapButtonWidget",
+              "CanvasWidget",
+              "ScrollPanelWidget",
+              "SliderWidget",
+              "Storage",
+              "OpenFileMode",
+              "TextAnchor",
+              "WaterBlock",
+              "MagmaBlock",
+              "DiamondOreBlock",
+              "IronOreBlock",
+              "CopperOreBlock",
+              "CoalOreBlock",
+              "GermaniumOreBlock",
+              "SulphurOreBlock",
+              "SaltpeterOreBlock"
+          }
+
+          found = {}
+
+          dlls = sorted(
+              root.glob("survivalcraftapi.*/**/*.dll")
+          )
+
+          for dll in dlls:
+              for kind in ["c", "s", "e", "i"]:
+                  result = subprocess.run(
+                      [tool, "-l", kind, str(dll)],
+                      capture_output=True,
+                      text=True
+                  )
+
+                  for line in result.stdout.splitlines():
+                      parts = line.strip().split()
+
+                      if len(parts) < 2:
+                          continue
+
+                      fullname = parts[-1]
+
+                      short = fullname.split(".")[-1]
+
+                      if short in wanted:
+                          found.setdefault(
+                              short,
+                              (str(dll), fullname)
+                          )
+
+          output = Path(
+              "report/SurvivalPlus-Alpha32-API.txt"
+          )
+
+          details = {
+              "BlocksManager": [
+                  "DamageItem(",
+                  "GetDurability(",
+                  "GetDamage("
+              ],
+              "ComponentMiner": [
+                  "DamageActiveTool(",
+                  "CalculateDigTime("
+              ],
+              "ComponentInventoryBase": [
+                  "override void Load(",
+                  "override void Save("
+              ],
+              "SubsystemGameInfo": [
+                  "DirectoryName"
+              ],
+              "ComponentInput": [
+                  'HookAction("UpdateInput"'
+              ],
+              "ComponentGui": [
+                  'HookAction("GuiUpdate"',
+                  'HookAction("GuiDraw"'
+              ],
+              "SubsystemTerrain": [
+                  "virtual void DestroyCell("
+              ]
+          }
+
+          with output.open(
+              "w",
+              encoding="utf-8"
+          ) as report:
+
+              report.write(
+                  "SURVIVALPLUS ALPHA 3.2 API\n"
+              )
+
+              for name in sorted(wanted):
+                  report.write(
+                      "\n\n===== " + name + " =====\n"
+                  )
+
+                  if name not in found:
+                      report.write("NOT FOUND\n")
+                      continue
+
+                  dll, fullname = found[name]
+
+                  report.write(
+                      "TYPE: " + fullname + "\n"
+                  )
+
+                  print("Reading:", fullname, flush=True)
+
+                  result = subprocess.run(
+                      [tool, "-t", fullname, dll],
+                      capture_output=True,
+                      text=True
+                  )
+
+                  if result.returncode != 0:
+                      report.write("READ ERROR\n")
+                      continue
+
+                  source = result.stdout
+                  lines = source.splitlines()
+
+                  if "public enum " in source and (
+                      name.endswith("Mode") or
+                      name.endswith("State") or
+                      name.endswith("Type") or
+                      name in [
+                          "WidgetAlignment",
+                          "TextAnchor"
+                      ]
+                  ):
+                      report.write(source + "\n")
+                  else:
+                      for line in lines:
+                          text = line.strip()
+
+                          if re.match(
+                              r"^(public|protected)\s+",
+                              text
+                          ):
+                              report.write(text + "\n")
+
+                  if name in details:
+                      selected = set()
+
+                      for i, line in enumerate(lines):
+                          if any(
+                              key in line
+                              for key in details[name]
+                          ):
+                              selected.update(
+                                  range(
+                                      max(0, i - 5),
+                                      min(len(lines), i + 60)
+                                  )
+                              )
+
+                      report.write(
+                          "\n--- IMPLEMENTATION DETAILS ---\n"
+                      )
+
+                      previous = -2
+
+                      for i in sorted(selected):
+                          if i != previous + 1:
+                              report.write("\n---\n")
+
+                          report.write(
+                              str(i + 1) +
+                              ": " +
+                              lines[i] +
+                              "\n"
+                          )
+
+                          previous = i
+
+          print("Found:", len(found))
+          print("Missing:", sorted(wanted - set(found)))
+
+          if not found:
+              raise RuntimeError("No API classes found")
+          PY
+
+      - name: Download Alpha 3.2 API reference
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha32-API
+          path: report/SurvivalPlus-Alpha32-API.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Project summary
+        run: |
+          echo "## SurvivalPlus Alpha 3.2 Dev1" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Vein Miner 30" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Fixed block whitelist removed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- No spare durability reserve" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Alpha 3.1 UI preserved" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Map development API report generated" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Runtime testing required" >> "$GITHUB_STEP_SUMMARY"
