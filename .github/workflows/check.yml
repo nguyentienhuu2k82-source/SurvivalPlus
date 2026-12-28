@@ -1,4 +1,4 @@
-name: SurvivalPlus Library Check
+name: SurvivalPlus API Setup
 
 on:
   push:
@@ -16,35 +16,60 @@ jobs:
       - name: Setup NuGet
         uses: NuGet/setup-nuget@v2
 
-      - name: Find Survivalcraft API
+      - name: Configure package sources
         shell: pwsh
         run: |
-          $source = "https://nuget.fury.io/survivalcraftapi"
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <clear />
+              <add key="SCAPI" value="https://nuget.fury.io/survivalcraftapi" />
+              <add key="NuGet" value="https://api.nuget.org/v3/index.json" />
+            </packageSources>
+          </configuration>
+          '@ | Set-Content NuGet.Config -Encoding utf8
 
-          Write-Host "=== AVAILABLE VERSIONS ==="
+          nuget sources List -ConfigFile NuGet.Config
 
-          nuget list SurvivalcraftAPI.Survivalcraft `
-            -Source $source `
-            -AllVersions `
-            -Prerelease `
-            -NonInteractive
-
-      - name: Download API 1.8.1.2
+      - name: Download Survivalcraft API 1.8.1.2
         shell: pwsh
         run: |
-          $source = "https://nuget.fury.io/survivalcraftapi"
-
-          nuget install SurvivalcraftAPI.Survivalcraft `
-            -Version 1.8.1.2 `
-            -Source $source `
-            -OutputDirectory libs `
-            -NonInteractive
+          nuget install SurvivalcraftAPI.Survivalcraft -Version 1.8.1.2 -ConfigFile NuGet.Config -OutputDirectory libs -NonInteractive -Verbosity detailed
 
           if ($LASTEXITCODE -ne 0) {
-            throw "API 1.8.1.2 download failed"
+            throw "Cannot install Survivalcraft API"
           }
 
-          Write-Host "=== API DOWNLOAD SUCCESS ==="
+          Write-Host "API DOWNLOAD SUCCESS"
+
+      - name: Check game libraries
+        shell: pwsh
+        run: |
+          Write-Host "=== GAME LIBRARIES ==="
 
           Get-ChildItem libs -Recurse -Filter *.dll |
-            Select-Object FullName
+            ForEach-Object {
+              Write-Host $_.FullName
+            }
+
+          Write-Host "=== PACKAGE INFORMATION ==="
+
+          Get-ChildItem libs -Directory |
+            ForEach-Object {
+              Write-Host $_.Name
+            }
+
+      - name: Save library information
+        shell: pwsh
+        run: |
+          Get-ChildItem libs -Recurse -Filter *.dll |
+            Select-Object FullName, Length |
+            Format-List |
+            Out-File libraries.txt
+
+      - name: Upload library report
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Library-Report
+          path: libraries.txt
