@@ -1,0 +1,1178 @@
+name: SurvivalPlus v0.2 Alpha 3
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha3.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Find successful Alpha 2 build
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          RUN_ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha2.yml/runs?branch=main&status=success&per_page=30" \
+            --jq '[.workflow_runs[] | select(.head_sha | startswith("f687d76"))][0].id // empty')
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Alpha 2 build f687d76 not found"
+            exit 1
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Alpha 2 run: $RUN_ID"
+
+      - name: Download Alpha 2 source
+        uses: actions/download-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha2-Source
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          path: previous
+
+      - name: Prepare Alpha 3 project
+        run: |
+          mkdir -p SurvivalPlus package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import shutil
+
+          root = Path("previous")
+
+          required = [
+              "SurvivalPlusLoader.cs",
+              "AlphaFeatures.cs",
+              "TouchControls.cs",
+              "SurvivalPlus.csproj",
+              "modinfo.json"
+          ]
+
+          for name in required:
+              matches = list(root.rglob(name))
+
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      "Missing or duplicate: " + name
+                  )
+
+              target = (
+                  Path("package") / name
+                  if name == "modinfo.json"
+                  else Path("SurvivalPlus") / name
+              )
+
+              shutil.copyfile(matches[0], target)
+              print("Imported:", name)
+
+          loader = Path(
+              "SurvivalPlus/SurvivalPlusLoader.cs"
+          )
+
+          cs = loader.read_text(encoding="utf-8")
+
+          def replace_once(text, old, new):
+              if text.count(old) != 1:
+                  raise RuntimeError(
+                      "Unexpected source: " + old
+                  )
+              return text.replace(old, new, 1)
+
+          cs = replace_once(
+              cs,
+              "public override void GuiDraw(",
+              "private void LegacyGuiDraw("
+          )
+
+          cs = replace_once(
+              cs,
+              "deathPoints[data] = player.ComponentBody.Position;",
+              "deathPoints[data] = player.ComponentBody.Position;"
+              "\n            RecordDeath(data, player.ComponentBody.Position);"
+          )
+
+          cs = replace_once(
+              cs,
+              "maps.Clear();",
+              "maps.Clear();\n            CleanupAdvancedMap();"
+          )
+
+          loader.write_text(cs, encoding="utf-8")
+
+          controls = Path(
+              "SurvivalPlus/TouchControls.cs"
+          )
+
+          cs = controls.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "controls.VeinButton.IsVisible = visible;",
+              "controls.VeinButton.IsVisible = visible;"
+              "\n            UpdateMapButton(player, visible);"
+              "\n            PositionAlphaButtons(player, controls);"
+          )
+
+          controls.write_text(cs, encoding="utf-8")
+
+          features = Path(
+              "SurvivalPlus/AlphaFeatures.cs"
+          )
+
+          cs = features.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "originalStackSizes.Clear();",
+              "originalStackSizes.Clear();"
+              "\n            CleanupAdvancedMap();"
+          )
+
+          features.write_text(cs, encoding="utf-8")
+
+          project = Path(
+              "SurvivalPlus/SurvivalPlus.csproj"
+          )
+
+          cs = project.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "0.2.0-alpha.2",
+              "0.2.0-alpha.3"
+          )
+
+          project.write_text(cs, encoding="utf-8")
+
+          infofile = Path("package/modinfo.json")
+
+          info = json.loads(
+              infofile.read_text(encoding="utf-8")
+          )
+
+          info["Version"] = "0.2.0.3"
+
+          info["Description"] = (
+              "Alpha 3 - Advanced Mini Map, Radar, "
+              "Coordinates, Compass, Zoom, "
+              "Vein Miner 16, Stack 999, "
+              "Touch Controls, Keep Inventory and XP"
+          )
+
+          infofile.write_text(
+              json.dumps(info, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Alpha 3 project prepared")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create Advanced Mini Map
+        run: |
+          cat > SurvivalPlus/AdvancedMap.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Engine.Graphics;
+          using Engine.Media;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private const int MapResolution = 24;
+                  private const int RadarRange = 48;
+                  private const int MaxRadarTargets = 80;
+
+                  private static readonly int[] ZoomRanges =
+                      new int[] { 32, 64, 128 };
+
+                  private sealed class RadarTarget
+                  {
+                      public Vector3 Position;
+                      public Color Color;
+                      public bool Chasing;
+                  }
+
+                  private sealed class AdvancedMapState
+                  {
+                      public int ZoomIndex = 1;
+
+                      public int Range =>
+                          ZoomRanges[ZoomIndex];
+
+                      public Color[,] Cells = new Color[
+                          MapResolution * 2 + 1,
+                          MapResolution * 2 + 1];
+
+                      public readonly List<RadarTarget> Targets =
+                          new List<RadarTarget>();
+
+                      public readonly List<Vector3> DeathHistory =
+                          new List<Vector3>();
+
+                      public BitmapButtonWidget ZoomButton;
+                      public ContainerWidget Parent;
+
+                      public long NextTerrainUpdate;
+                      public long NextRadarUpdate;
+
+                      public int CenterX;
+                      public int CenterZ;
+
+                      public bool Danger;
+
+                      public void RemoveButton()
+                      {
+                          if (ZoomButton?.ParentWidget != null)
+                          {
+                              ZoomButton.ParentWidget
+                                  .RemoveChildren(ZoomButton);
+                          }
+
+                          ZoomButton = null;
+                          Parent = null;
+                      }
+                  }
+
+                  private readonly Dictionary<
+                      PlayerData, AdvancedMapState>
+                      advancedMaps =
+                          new Dictionary<
+                              PlayerData, AdvancedMapState>();
+
+                  private AdvancedMapState GetMapState(
+                      PlayerData data)
+                  {
+                      if (!advancedMaps.TryGetValue(
+                          data,
+                          out AdvancedMapState state))
+                      {
+                          state = new AdvancedMapState();
+                          advancedMaps.Add(data, state);
+                      }
+
+                      return state;
+                  }
+
+                  private void RecordDeath(
+                      PlayerData data,
+                      Vector3 position)
+                  {
+                      if (data == null)
+                          return;
+
+                      AdvancedMapState state =
+                          GetMapState(data);
+
+                      state.DeathHistory.Insert(0, position);
+
+                      if (state.DeathHistory.Count > 5)
+                          state.DeathHistory.RemoveAt(5);
+                  }
+
+                  private void UpdateMapButton(
+                      ComponentPlayer player,
+                      bool visible)
+                  {
+                      if (player?.PlayerData == null ||
+                          player.GuiWidget == null)
+                      {
+                          return;
+                      }
+
+                      AdvancedMapState state =
+                          GetMapState(player.PlayerData);
+
+                      if (state.ZoomButton == null ||
+                          state.Parent != player.GuiWidget)
+                      {
+                          state.RemoveButton();
+
+                          state.Parent = player.GuiWidget;
+
+                          state.ZoomButton = CreateButton(
+                              "SurvivalPlusZoom",
+                              state.Range + "m",
+                              86f,
+                              48f,
+                              20f,
+                              260f,
+                              WidgetAlignment.Near);
+
+                          state.ZoomButton.Color =
+                              new Color(118, 218, 255);
+
+                          state.Parent.AddChildren(
+                              state.ZoomButton);
+                      }
+
+                      state.ZoomButton.IsVisible = visible;
+
+                      if (!visible)
+                          return;
+
+                      if (state.ZoomButton.IsClicked)
+                      {
+                          state.ZoomIndex =
+                              (state.ZoomIndex + 1)
+                              % ZoomRanges.Length;
+
+                          state.NextTerrainUpdate = 0;
+                          state.NextRadarUpdate = 0;
+
+                          state.ZoomButton.Text =
+                              state.Range + "m";
+
+                          player.ComponentGui
+                              ?.DisplaySmallMessage(
+                                  "Map range: " +
+                                  state.Range + " blocks",
+                                  new Color(100, 225, 255),
+                                  false,
+                                  false);
+                      }
+                  }
+
+                  private void PositionAlphaButtons(
+                      ComponentPlayer player,
+                      TouchControls controls)
+                  {
+                      if (player?.GuiWidget == null ||
+                          controls == null)
+                          return;
+
+                      AdvancedMapState state =
+                          GetMapState(player.PlayerData);
+
+                      float h = player.GuiWidget.ActualSize.Y;
+
+                      if (h <= 0f)
+                          return;
+
+                      float top = Math.Clamp(
+                          h * 0.39f,
+                          125f,
+                          320f);
+
+                      if (controls.VeinButton != null)
+                      {
+                          controls.VeinButton.Size =
+                              new Vector2(105f, 48f);
+
+                          controls.VeinButton.Margin =
+                              new Vector2(115f, top);
+                      }
+
+                      if (state.ZoomButton != null)
+                      {
+                          state.ZoomButton.Margin =
+                              new Vector2(20f, top);
+                      }
+                  }
+
+                  private static void RefreshAdvancedTerrain(
+                      AdvancedMapState state,
+                      Terrain terrain,
+                      Vector3 position,
+                      long now)
+                  {
+                      if (now < state.NextTerrainUpdate)
+                          return;
+
+                      state.NextTerrainUpdate = now + 500;
+
+                      state.CenterX =
+                          Terrain.ToCell(position.X);
+
+                      state.CenterZ =
+                          Terrain.ToCell(position.Z);
+
+                      float step =
+                          (float)state.Range / MapResolution;
+
+                      for (int z = -MapResolution;
+                           z <= MapResolution;
+                           z++)
+                      {
+                          for (int x = -MapResolution;
+                               x <= MapResolution;
+                               x++)
+                          {
+                              if (x * x + z * z >
+                                  MapResolution * MapResolution)
+                              {
+                                  continue;
+                              }
+
+                              int worldX = state.CenterX +
+                                  (int)MathF.Round(x * step);
+
+                              int worldZ = state.CenterZ +
+                                  (int)MathF.Round(z * step);
+
+                              state.Cells[
+                                  x + MapResolution,
+                                  z + MapResolution] =
+                                      GetTerrainColor(
+                                          terrain,
+                                          worldX,
+                                          worldZ);
+                          }
+                      }
+                  }
+
+                  private static Color GetRadarColor(
+                      ComponentCreature creature)
+                  {
+                      if (creature is ComponentPlayer)
+                          return new Color(205, 106, 255);
+
+                      CreatureCategory category =
+                          creature.Category;
+
+                      if ((category &
+                          CreatureCategory.LandPredator) != 0)
+                      {
+                          return new Color(255, 58, 65);
+                      }
+
+                      if ((category &
+                          CreatureCategory.WaterPredator) != 0)
+                      {
+                          return new Color(255, 147, 40);
+                      }
+
+                      if ((category &
+                          CreatureCategory.WaterOther) != 0)
+                      {
+                          return new Color(76, 204, 255);
+                      }
+
+                      if ((category &
+                          CreatureCategory.Bird) != 0)
+                      {
+                          return new Color(245, 245, 255);
+                      }
+
+                      return new Color(90, 255, 108);
+                  }
+
+                  private static void RefreshRadar(
+                      AdvancedMapState state,
+                      ComponentPlayer player,
+                      Vector3 position,
+                      long now)
+                  {
+                      if (now < state.NextRadarUpdate)
+                          return;
+
+                      state.NextRadarUpdate = now + 200;
+
+                      state.Targets.Clear();
+                      state.Danger = false;
+
+                      SubsystemBodies bodies =
+                          player.ComponentMiner
+                              ?.m_subsystemBodies;
+
+                      if (bodies == null)
+                          return;
+
+                      foreach (ComponentBody body in bodies.Bodies)
+                      {
+                          if (body == null ||
+                              body == player.ComponentBody)
+                          {
+                              continue;
+                          }
+
+                          Vector3 p = body.Position;
+
+                          float dx = p.X - position.X;
+                          float dz = p.Z - position.Z;
+                          float dy = p.Y - position.Y;
+
+                          float distanceSquared =
+                              dx * dx + dz * dz + dy * dy;
+
+                          if (distanceSquared >
+                              RadarRange * RadarRange)
+                          {
+                              continue;
+                          }
+
+                          ComponentCreature creature =
+                              body.Entity.FindComponent<
+                                  ComponentCreature>(false);
+
+                          if (creature == null ||
+                              creature.ComponentHealth == null ||
+                              creature.ComponentHealth.Health <= 0f)
+                          {
+                              continue;
+                          }
+
+                          ComponentChaseBehavior chase =
+                              body.Entity.FindComponent<
+                                  ComponentChaseBehavior>(false);
+
+                          bool chasing =
+                              chase != null &&
+                              chase.Target == player;
+
+                          if (chasing)
+                              state.Danger = true;
+
+                          if (state.Targets.Count >=
+                              MaxRadarTargets && !chasing)
+                          {
+                              continue;
+                          }
+
+                          state.Targets.Add(
+                              new RadarTarget
+                              {
+                                  Position = p,
+                                  Color = GetRadarColor(creature),
+                                  Chasing = chasing
+                              });
+                      }
+                  }
+
+                  private static Vector2 MapOffset(
+                      AdvancedMapState state,
+                      Vector3 world,
+                      float radius)
+                  {
+                      float scale = radius / state.Range;
+
+                      return new Vector2(
+                          (world.X - state.CenterX) * scale,
+                          (world.Z - state.CenterZ) * scale);
+                  }
+
+                  private static void DrawMapPoint(
+                      FlatBatch2D batch,
+                      AdvancedMapState state,
+                      Vector2 center,
+                      Vector3 world,
+                      float radius,
+                      float markerSize,
+                      Color color,
+                      bool clampToEdge)
+                  {
+                      Vector2 offset =
+                          MapOffset(state, world, radius);
+
+                      float d = MathF.Sqrt(
+                          offset.X * offset.X +
+                          offset.Y * offset.Y);
+
+                      float limit = Math.Max(
+                          1f,
+                          radius - markerSize - 3f);
+
+                      if (d > limit)
+                      {
+                          if (!clampToEdge)
+                              return;
+
+                          offset = offset * (limit / d);
+                      }
+
+                      Vector2 point = center + offset;
+
+                      batch.QueueDisc(
+                          point,
+                          new Vector2(markerSize + 1.4f),
+                          0f,
+                          new Color(15, 21, 26),
+                          12);
+
+                      batch.QueueDisc(
+                          point,
+                          new Vector2(markerSize),
+                          0f,
+                          color,
+                          12);
+                  }
+
+                  private static void DrawPlayerArrow(
+                      FlatBatch2D batch,
+                      Camera camera,
+                      Vector2 point,
+                      float size)
+                  {
+                      Vector3 view = camera.ViewDirection;
+
+                      float length = MathF.Sqrt(
+                          view.X * view.X +
+                          view.Z * view.Z);
+
+                      Vector2 dir = length > 0.001f
+                          ? new Vector2(
+                              view.X / length,
+                              view.Z / length)
+                          : new Vector2(0f, -1f);
+
+                      Vector2 right =
+                          new Vector2(-dir.Y, dir.X);
+
+                      for (int i = 0; i < 2; i++)
+                      {
+                          float s = i == 0
+                              ? size + 2.5f
+                              : size;
+
+                          Color color = i == 0
+                              ? new Color(18, 23, 31)
+                              : new Color(255, 255, 255);
+
+                          batch.QueueTriangle(
+                              point + dir * s,
+                              point - dir * s * 0.65f
+                                  + right * s * 0.65f,
+                              point - dir * s * 0.65f
+                                  - right * s * 0.65f,
+                              0f,
+                              color);
+                      }
+                  }
+
+                  private static void DrawTextCentered(
+                      FontBatch2D font,
+                      BitmapFont bitmapFont,
+                      string text,
+                      Vector2 position,
+                      float scale,
+                      Color color)
+                  {
+                      Vector2 size = bitmapFont.MeasureText(
+                          text,
+                          new Vector2(scale),
+                          Vector2.Zero);
+
+                      Vector2 start =
+                          position - size * 0.5f;
+
+                      font.QueueText(
+                          text,
+                          start + new Vector2(1.5f),
+                          0f,
+                          new Color(12, 14, 20),
+                          default,
+                          new Vector2(scale));
+
+                      font.QueueText(
+                          text,
+                          start,
+                          0f,
+                          color,
+                          default,
+                          new Vector2(scale));
+                  }
+
+                  private static string GetMapClock(
+                      ComponentGui gui)
+                  {
+                      if (gui.m_subsystemTimeOfDay == null)
+                          return "--:--";
+
+                      float day =
+                          gui.m_subsystemTimeOfDay.TimeOfDay;
+
+                      day -= MathF.Floor(day);
+
+                      int minutes = (int)(day * 1440f);
+
+                      int hour = (minutes / 60) % 24;
+                      int minute = minutes % 60;
+
+                      return hour.ToString("D2")
+                          + ":"
+                          + minute.ToString("D2");
+                  }
+
+                  public override void GuiDraw(
+                      ComponentGui gui,
+                      Camera camera,
+                      int drawOrder)
+                  {
+                      ComponentPlayer player =
+                          gui?.m_componentPlayer;
+
+                      if (player?.PlayerData == null ||
+                          camera == null ||
+                          camera.GameWidget != player.GameWidget)
+                      {
+                          return;
+                      }
+
+                      if (gui.ModalPanelWidget != null ||
+                          gui.IsGameMenuDialogVisible())
+                      {
+                          return;
+                      }
+
+                      Terrain terrain =
+                          gui.m_subsystemTerrain?.Terrain;
+
+                      if (terrain == null ||
+                          player.ComponentBody == null)
+                          return;
+
+                      PlayerData data = player.PlayerData;
+
+                      AdvancedMapState state =
+                          GetMapState(data);
+
+                      Vector3 position =
+                          player.ComponentBody.Position;
+
+                      long now = Environment.TickCount64;
+
+                      RefreshAdvancedTerrain(
+                          state,
+                          terrain,
+                          position,
+                          now);
+
+                      RefreshRadar(
+                          state,
+                          player,
+                          position,
+                          now);
+
+                      Vector2 screen = camera.ViewportSize;
+
+                      if (screen.X < 100f ||
+                          screen.Y < 100f)
+                          return;
+
+                      float unit = Math.Clamp(
+                          Math.Min(screen.X, screen.Y) / 720f,
+                          0.65f,
+                          2.5f);
+
+                      float radius =
+                          Math.Min(screen.X, screen.Y)
+                          * 0.115f;
+
+                      float pixel =
+                          radius / MapResolution;
+
+                      float margin = 25f * unit;
+
+                      Vector2 center = new Vector2(
+                          screen.X - radius - margin,
+                          radius + margin);
+
+                      FlatBatch2D batch =
+                          renderer.FlatBatch();
+
+                      BitmapFont bitmapFont =
+                          BitmapFont.DebugFont;
+
+                      FontBatch2D font =
+                          renderer.FontBatch(
+                              bitmapFont,
+                              2);
+
+                      batch.QueueDisc(
+                          center,
+                          new Vector2(radius + 5f * unit),
+                          0f,
+                          new Color(15, 20, 27),
+                          64);
+
+                      for (int z = -MapResolution;
+                           z <= MapResolution;
+                           z++)
+                      {
+                          for (int x = -MapResolution;
+                               x <= MapResolution;
+                               x++)
+                          {
+                              if (x * x + z * z >
+                                  MapResolution * MapResolution)
+                              {
+                                  continue;
+                              }
+
+                              Color color = state.Cells[
+                                  x + MapResolution,
+                                  z + MapResolution];
+
+                              Vector2 point = center +
+                                  new Vector2(
+                                      (x - 0.5f) * pixel,
+                                      (z - 0.5f) * pixel);
+
+                              batch.QueueQuad(
+                                  point,
+                                  point + new Vector2(
+                                      pixel + 0.35f),
+                                  0f,
+                                  color);
+                          }
+                      }
+
+                      batch.QueueEllipse(
+                          center,
+                          new Vector2(radius + 2f * unit),
+                          0f,
+                          new Color(213, 228, 234),
+                          64);
+
+                      bool blink = (now / 250) % 2 == 0;
+
+                      foreach (RadarTarget target
+                          in state.Targets)
+                      {
+                          Color color = target.Color;
+                          float marker = 2.9f * unit;
+
+                          if (target.Chasing)
+                          {
+                              color = blink
+                                  ? new Color(255, 35, 35)
+                                  : new Color(255, 235, 100);
+
+                              marker = 4.4f * unit;
+                          }
+
+                          DrawMapPoint(
+                              batch,
+                              state,
+                              center,
+                              target.Position,
+                              radius,
+                              marker,
+                              color,
+                              false);
+                      }
+
+                      DrawMapPoint(
+                          batch,
+                          state,
+                          center,
+                          data.SpawnPosition,
+                          radius,
+                          5f * unit,
+                          new Color(255, 218, 48),
+                          true);
+
+                      for (int i =
+                          state.DeathHistory.Count - 1;
+                          i >= 0;
+                          i--)
+                      {
+                          Color color = i == 0
+                              ? new Color(255, 45, 65)
+                              : new Color(166, 83, 91);
+
+                          float marker = i == 0
+                              ? 4.8f * unit
+                              : 3.1f * unit;
+
+                          DrawMapPoint(
+                              batch,
+                              state,
+                              center,
+                              state.DeathHistory[i],
+                              radius,
+                              marker,
+                              color,
+                              i == 0);
+                      }
+
+                      Vector2 arrowPoint =
+                          center + MapOffset(
+                              state,
+                              position,
+                              radius);
+
+                      DrawPlayerArrow(
+                          batch,
+                          camera,
+                          arrowPoint,
+                          8.5f * unit);
+
+                      float compassDistance =
+                          radius + 13f * unit;
+
+                      float textScale = unit;
+
+                      DrawTextCentered(
+                          font,
+                          bitmapFont,
+                          "N",
+                          center + new Vector2(
+                              0f, -compassDistance),
+                          textScale,
+                          new Color(255, 87, 87));
+
+                      DrawTextCentered(
+                          font,
+                          bitmapFont,
+                          "S",
+                          center + new Vector2(
+                              0f, compassDistance),
+                          textScale,
+                          Color.White);
+
+                      DrawTextCentered(
+                          font,
+                          bitmapFont,
+                          "W",
+                          center + new Vector2(
+                              -compassDistance, 0f),
+                          textScale,
+                          Color.White);
+
+                      DrawTextCentered(
+                          font,
+                          bitmapFont,
+                          "E",
+                          center + new Vector2(
+                              compassDistance, 0f),
+                          textScale,
+                          Color.White);
+
+                      int xPos = Terrain.ToCell(position.X);
+                      int yPos = Terrain.ToCell(position.Y);
+                      int zPos = Terrain.ToCell(position.Z);
+
+                      string coords =
+                          $"X:{xPos} Y:{yPos} Z:{zPos}";
+
+                      float homeX =
+                          data.SpawnPosition.X - position.X;
+
+                      float homeZ =
+                          data.SpawnPosition.Z - position.Z;
+
+                      int homeDistance = (int)MathF.Round(
+                          MathF.Sqrt(
+                              homeX * homeX +
+                              homeZ * homeZ));
+
+                      string clock =
+                          GetMapClock(gui);
+
+                      string home =
+                          $"{clock}  HOME:{homeDistance}";
+
+                      float infoY = center.Y +
+                          radius + 31f * unit;
+
+                      float infoWidth =
+                          Math.Max(
+                              bitmapFont.MeasureText(
+                                  coords,
+                                  new Vector2(textScale),
+                                  Vector2.Zero).X,
+                              bitmapFont.MeasureText(
+                                  home,
+                                  new Vector2(textScale),
+                                  Vector2.Zero).X)
+                          + 12f * unit;
+
+                      float maxWidth = screen.X - 10f;
+
+                      infoWidth =
+                          Math.Min(infoWidth, maxWidth);
+
+                      float infoX =
+                          Math.Min(
+                              center.X,
+                              screen.X -
+                              infoWidth * 0.5f -
+                              5f);
+
+                      batch.QueueQuad(
+                          new Vector2(
+                              infoX - infoWidth * 0.5f,
+                              infoY - 10f * unit),
+                          new Vector2(
+                              infoX + infoWidth * 0.5f,
+                              infoY + 27f * unit),
+                          0f,
+                          new Color(15, 22, 30, 190));
+
+                      DrawTextCentered(
+                          font,
+                          bitmapFont,
+                          coords,
+                          new Vector2(infoX, infoY),
+                          textScale,
+                          Color.White);
+
+                      DrawTextCentered(
+                          font,
+                          bitmapFont,
+                          home,
+                          new Vector2(
+                              infoX,
+                              infoY + 17f * unit),
+                          textScale,
+                          new Color(255, 224, 116));
+
+                      if (state.Danger)
+                      {
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              "! DANGER !",
+                              new Vector2(
+                                  screen.X * 0.5f,
+                                  42f * unit),
+                              1.35f * unit,
+                              blink
+                                  ? new Color(255, 55, 55)
+                                  : new Color(255, 199, 80));
+                      }
+
+                      renderer.Flush();
+                  }
+
+                  private void CleanupAdvancedMap()
+                  {
+                      foreach (var pair in advancedMaps)
+                      {
+                          pair.Value.RemoveButton();
+                          pair.Value.Targets.Clear();
+                          pair.Value.DeathHistory.Clear();
+                      }
+
+                      advancedMaps.Clear();
+                  }
+              }
+          }
+          EOF
+
+      - name: Validate Alpha 3 source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = "\n".join(
+              p.read_text(encoding="utf-8")
+              for p in Path("SurvivalPlus").glob("*.cs")
+          )
+
+          features = {
+              "Stack 999": "MaxStackSize = 999",
+              "Vein Miner 16": "MaxVeinBlocks = 16",
+              "Jump button": "SurvivalPlusJump",
+              "VM toggle": "SurvivalPlusVein",
+              "Split Touch": "LookControlMode.SplitTouch",
+              "Keep inventory": "DeadBeforeDrops",
+              "Keep XP": "ReduceLevelUponDeath",
+              "Radar": "RefreshRadar",
+              "Radar range": "RadarRange = 48",
+              "Zoom": "SurvivalPlusZoom",
+              "Coordinates": "string coords",
+              "Clock": "GetMapClock",
+              "Death history": "DeathHistory",
+              "Danger alert": "! DANGER !"
+          }
+
+          for name, token in features.items():
+              if token not in source:
+                  raise RuntimeError(
+                      "Missing source: " + name
+                  )
+
+              print("Found:", name)
+
+          if source.count(
+              "public override void GuiDraw("
+          ) != 1:
+              raise RuntimeError(
+                  "Unexpected GuiDraw count"
+              )
+
+          print("Alpha 3 source validation completed")
+          PY
+
+      - name: Compile SurvivalPlus Alpha 3
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package SurvivalPlus Alpha 3
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-v0.2-Alpha3.scmod \
+            modinfo.json \
+            SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-v0.2-Alpha3.scmod
+
+          echo "## SurvivalPlus v0.2 Alpha 3" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Survivalcraft API 1.8.1.2" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Advanced Mini Map" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Creature radar: 48 blocks" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Hostile chase warning" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Coordinates and compass" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Clock and spawn distance" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Zoom: 32 / 64 / 128" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Session death history: 5" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Alpha 2 features included" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Runtime testing required" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download SurvivalPlus Alpha 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-v0.2-Alpha3
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Download Alpha 3 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha3-Source
+          path: |
+            SurvivalPlus/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 30
