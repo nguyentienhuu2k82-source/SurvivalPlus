@@ -1,0 +1,1667 @@
+name: SurvivalPlus Alpha 3.2 Dev2 Full Map
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha32dev2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Find Dev1 source
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          RUN_ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha32.yml/runs?branch=main&status=success&per_page=50" \
+            --jq '.workflow_runs[0].id // empty')
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Dev1 build not found"
+            exit 1
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Using Dev1 run: $RUN_ID"
+
+      - name: Download Dev1 source
+        uses: actions/download-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha32-Source
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          path: previous
+
+      - name: Prepare Alpha 3.2 Dev2
+        run: |
+          mkdir -p SurvivalPlus package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import shutil
+          import re
+
+          root = Path("previous")
+
+          required = [
+              "SurvivalPlusLoader.cs",
+              "AlphaFeatures.cs",
+              "AdvancedMap.cs",
+              "TouchControls.cs",
+              "CleanUI.cs",
+              "SurvivalPlus.csproj",
+              "modinfo.json"
+          ]
+
+          for name in required:
+              matches = list(root.rglob(name))
+
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      "Missing or duplicate: " + name
+                  )
+
+              folder = (
+                  "package"
+                  if name == "modinfo.json"
+                  else "SurvivalPlus"
+              )
+
+              shutil.copyfile(
+                  matches[0],
+                  Path(folder) / name
+              )
+
+              print("Imported:", name)
+
+          def replace_once(text, old, new):
+              if text.count(old) != 1:
+                  raise RuntimeError(
+                      "Unexpected source: " + old
+                  )
+
+              return text.replace(old, new, 1)
+
+          path = Path("SurvivalPlus/AdvancedMap.cs")
+          cs = path.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "state.DeathHistory.Count > 5",
+              "state.DeathHistory.Count > 3"
+          )
+
+          cs = replace_once(
+              cs,
+              "state.DeathHistory.RemoveAt(5);",
+              "state.DeathHistory.RemoveAt(3);"
+          )
+
+          cs = replace_once(
+              cs,
+              "Vector2 arrowPoint =",
+              "DrawMiniWaypoints("
+              "batch, state, data, center, radius, unit);"
+              "\n\n            Vector2 arrowPoint ="
+          )
+
+          cs = replace_once(
+              cs,
+              "advancedMaps.Clear();",
+              "advancedMaps.Clear();"
+              "\n            CleanupWorldMaps();"
+          )
+
+          path.write_text(cs, encoding="utf-8")
+
+          path = Path("SurvivalPlus/TouchControls.cs")
+          cs = path.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "UpdateCleanUI(gui, player, controls);",
+              "UpdateCleanUI(gui, player, controls);"
+              "\n            UpdateWorldMap(gui, player, visible);"
+          )
+
+          path.write_text(cs, encoding="utf-8")
+
+          path = Path("SurvivalPlus/AlphaFeatures.cs")
+          cs = path.read_text(encoding="utf-8")
+
+          start = cs.find(
+              "private static readonly HashSet<string>"
+          )
+
+          if start >= 0:
+              end = cs.index(
+                  "private void RegisterAlphaHooks()",
+                  start
+              )
+
+              cs = cs[:start] + cs[end:]
+
+          path.write_text(cs, encoding="utf-8")
+
+          path = Path("SurvivalPlus/SurvivalPlus.csproj")
+          cs = path.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "0.2.0-alpha.3.2.1",
+              "0.2.0-alpha.3.2.2"
+          )
+
+          path.write_text(cs, encoding="utf-8")
+
+          path = Path("package/modinfo.json")
+
+          info = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          info["Version"] = "0.2.0.33"
+
+          info["Description"] = (
+              "Alpha 3.2 Dev2 - Full Map, "
+              "Persistent Waypoints, "
+              "3 Temporary Death Markers, "
+              "Vein Miner 30, Stack 999, Clean UI"
+          )
+
+          path.write_text(
+              json.dumps(info, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Dev2 preparation complete")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create waypoint storage
+        run: |
+          cat > SurvivalPlus/WaypointStorage.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using System.Xml.Linq;
+          using Engine;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private const int MaximumWaypoints = 100;
+
+                  private static readonly Color[] WaypointColors =
+                  {
+                      new Color(50, 235, 240),
+                      new Color(255, 215, 65),
+                      new Color(115, 255, 110),
+                      new Color(255, 125, 50),
+                      new Color(195, 110, 255),
+                      new Color(255, 90, 135),
+                      new Color(255, 255, 255)
+                  };
+
+                  private sealed class SavedWaypoint
+                  {
+                      public string Name;
+                      public Vector3 Position;
+                      public int ColorIndex;
+                  }
+
+                  private sealed class WaypointStorage
+                  {
+                      public readonly List<SavedWaypoint> Points =
+                          new List<SavedWaypoint>();
+
+                      public string BasePath;
+                      public int Selected;
+                      public int Revision;
+                      public bool Writable;
+
+                      public SavedWaypoint Current
+                      {
+                          get
+                          {
+                              if (Points.Count == 0)
+                                  return null;
+
+                              Selected = Math.Clamp(
+                                  Selected,
+                                  0,
+                                  Points.Count - 1);
+
+                              return Points[Selected];
+                          }
+                      }
+
+                      public void Load(PlayerData data)
+                      {
+                          try
+                          {
+                              string world =
+                                  data.m_subsystemGameInfo
+                                      ?.DirectoryName;
+
+                              if (string.IsNullOrWhiteSpace(world))
+                                  return;
+
+                              string folder = Storage.CombinePaths(
+                                  world,
+                                  "SurvivalPlus");
+
+                              if (!Storage.DirectoryExists(folder))
+                                  Storage.CreateDirectory(folder);
+
+                              BasePath = Storage.CombinePaths(
+                                  folder,
+                                  "WP_" + data.PlayerIndex);
+
+                              bool exists = false;
+                              bool valid = false;
+
+                              for (int i = 0; i < 2; i++)
+                              {
+                                  string path =
+                                      BasePath + "_" + i + ".xml";
+
+                                  if (!Storage.FileExists(path))
+                                      continue;
+
+                                  exists = true;
+
+                                  try
+                                  {
+                                      if (Storage.GetFileSize(path)
+                                          > 131072)
+                                      {
+                                          continue;
+                                      }
+
+                                      XElement root =
+                                          XElement.Parse(
+                                              Storage.ReadAllText(
+                                                  path));
+
+                                      if (root.Name != "Waypoints")
+                                          continue;
+
+                                      int rev =
+                                          (int)root.Attribute(
+                                              "Revision");
+
+                                      if (rev <= 0 ||
+                                          rev <= Revision)
+                                      {
+                                          continue;
+                                      }
+
+                                      var loaded =
+                                          new List<SavedWaypoint>();
+
+                                      foreach (XElement item
+                                          in root.Elements("Point"))
+                                      {
+                                          string name =
+                                              (string)item.Attribute(
+                                                  "Name");
+
+                                          float x =
+                                              (float)item.Attribute("X");
+
+                                          float y =
+                                              (float)item.Attribute("Y");
+
+                                          float z =
+                                              (float)item.Attribute("Z");
+
+                                          int color =
+                                              (int)item.Attribute("Color");
+
+                                          if (string.IsNullOrWhiteSpace(name)
+                                              || name.Length > 32
+                                              || !float.IsFinite(x)
+                                              || !float.IsFinite(y)
+                                              || !float.IsFinite(z)
+                                              || color < 0
+                                              || color >= WaypointColors.Length
+                                              || loaded.Count >=
+                                                  MaximumWaypoints)
+                                          {
+                                              throw new FormatException();
+                                          }
+
+                                          loaded.Add(new SavedWaypoint
+                                          {
+                                              Name = name,
+                                              Position =
+                                                  new Vector3(x, y, z),
+                                              ColorIndex = color
+                                          });
+                                      }
+
+                                      Points.Clear();
+                                      Points.AddRange(loaded);
+
+                                      Revision = rev;
+                                      valid = true;
+                                  }
+                                  catch (Exception)
+                                  {
+                                      continue;
+                                  }
+                              }
+
+                              Writable = !exists || valid;
+                          }
+                          catch (Exception)
+                          {
+                              Writable = false;
+                          }
+                      }
+
+                      public bool Save()
+                      {
+                          if (!Writable ||
+                              string.IsNullOrEmpty(BasePath) ||
+                              Revision == int.MaxValue)
+                          {
+                              return false;
+                          }
+
+                          try
+                          {
+                              int next = Revision + 1;
+
+                              XElement root =
+                                  new XElement(
+                                      "Waypoints",
+                                      new XAttribute(
+                                          "Revision", next));
+
+                              foreach (SavedWaypoint wp in Points)
+                              {
+                                  root.Add(
+                                      new XElement(
+                                          "Point",
+                                          new XAttribute(
+                                              "Name", wp.Name),
+                                          new XAttribute(
+                                              "X", wp.Position.X),
+                                          new XAttribute(
+                                              "Y", wp.Position.Y),
+                                          new XAttribute(
+                                              "Z", wp.Position.Z),
+                                          new XAttribute(
+                                              "Color", wp.ColorIndex)));
+                              }
+
+                              string path = BasePath +
+                                  "_" + (next % 2) + ".xml";
+
+                              string text =
+                                  root.ToString(
+                                      SaveOptions.DisableFormatting);
+
+                              Storage.WriteAllText(path, text);
+
+                              if (Storage.ReadAllText(path) != text)
+                                  return false;
+
+                              Revision = next;
+
+                              return true;
+                          }
+                          catch (Exception)
+                          {
+                              return false;
+                          }
+                      }
+                  }
+
+                  private static float MapDistance(
+                      Vector3 first,
+                      Vector3 second)
+                  {
+                      float x = first.X - second.X;
+                      float z = first.Z - second.Z;
+
+                      return MathF.Sqrt(x * x + z * z);
+                  }
+              }
+          }
+          EOF
+
+      - name: Create interactive Full Map
+        run: |
+          cat > SurvivalPlus/WorldMap.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Engine.Graphics;
+          using Engine.Media;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private static readonly int[] FullMapRanges =
+                  {
+                      32, 64, 128, 256, 512, 1024
+                  };
+
+                  private sealed class WorldMapState
+                  {
+                      public ComponentPlayer Player;
+
+                      public WaypointStorage Storage =
+                          new WaypointStorage();
+
+                      public BitmapButtonWidget OpenButton;
+
+                      public CanvasWidget Panel;
+
+                      public MapSurface Surface;
+
+                      public ContainerWidget Parent;
+
+                      public readonly Dictionary<
+                          string, BitmapButtonWidget> Buttons =
+                              new Dictionary<
+                                  string, BitmapButtonWidget>();
+
+                      public int RangeIndex = 2;
+
+                      public int Range =>
+                          FullMapRanges[RangeIndex];
+
+                      public float CenterX;
+                      public float CenterZ;
+
+                      public string Message = "";
+
+                      public long MessageUntil;
+                      public long DeleteUntil;
+
+                      public SavedWaypoint PendingDelete;
+
+                      public bool Alive = true;
+
+                      public void Notify(string text)
+                      {
+                          Message = text;
+
+                          MessageUntil =
+                              Environment.TickCount64 + 2200;
+                      }
+
+                      public void Close()
+                      {
+                          if (Player?.ComponentGui != null &&
+                              Panel != null &&
+                              Player.ComponentGui.ModalPanelWidget
+                                  == Panel)
+                          {
+                              Player.ComponentGui.ModalPanelWidget =
+                                  null;
+                          }
+
+                          PendingDelete = null;
+                          DeleteUntil = 0;
+                      }
+
+                      public void Remove()
+                      {
+                          Alive = false;
+
+                          Close();
+
+                          if (OpenButton?.ParentWidget != null)
+                          {
+                              OpenButton.ParentWidget
+                                  .RemoveChildren(OpenButton);
+                          }
+
+                          OpenButton = null;
+                          Panel = null;
+                          Surface = null;
+
+                          Buttons.Clear();
+                          Parent = null;
+                      }
+                  }
+
+                  private readonly Dictionary<
+                      PlayerData, WorldMapState>
+                      worldMaps =
+                          new Dictionary<
+                              PlayerData, WorldMapState>();
+
+                  private WorldMapState GetWorldMap(
+                      ComponentPlayer player)
+                  {
+                      PlayerData data = player.PlayerData;
+
+                      if (worldMaps.TryGetValue(
+                          data,
+                          out WorldMapState state))
+                      {
+                          if (state.Player == player &&
+                              state.Parent == player.GuiWidget)
+                          {
+                              return state;
+                          }
+
+                          state.Remove();
+
+                          worldMaps.Remove(data);
+                      }
+
+                      state = new WorldMapState();
+
+                      state.Player = player;
+                      state.Parent = player.GuiWidget;
+
+                      state.Storage.Load(data);
+
+                      worldMaps.Add(data, state);
+
+                      return state;
+                  }
+
+                  private static void CenterWorldMap(
+                      WorldMapState state)
+                  {
+                      Vector3 p =
+                          state.Player.ComponentBody.Position;
+
+                      state.CenterX = p.X;
+                      state.CenterZ = p.Z;
+
+                      if (state.Surface != null)
+                          state.Surface.NextRefresh = 0;
+                  }
+
+                  private static void MakeMapButton(
+                      WorldMapState state,
+                      string key,
+                      string text,
+                      float x,
+                      float y,
+                      float width,
+                      float height)
+                  {
+                      BitmapButtonWidget button =
+                          CreateButton(
+                              "SPMap_" + key,
+                              text,
+                              width,
+                              height,
+                              0f,
+                              0f,
+                              WidgetAlignment.Near);
+
+                      button.HorizontalAlignment =
+                          WidgetAlignment.Near;
+
+                      button.Margin = Vector2.Zero;
+
+                      state.Panel.AddChildren(button);
+
+                      state.Panel.SetWidgetPosition(
+                          button,
+                          new Vector2(x, y));
+
+                      ApplyTransparentStyle(
+                          button,
+                          Color.White,
+                          0.70f);
+
+                      if (button.m_rectangleWidget != null)
+                      {
+                          button.m_rectangleWidget.ColorTransform =
+                              new Color(20, 35, 50, 200);
+                      }
+
+                      state.Buttons.Add(key, button);
+                  }
+
+                  private void OpenWorldMap(
+                      WorldMapState state)
+                  {
+                      ComponentPlayer player = state.Player;
+
+                      ComponentGui gui = player.ComponentGui;
+
+                      if (gui.ModalPanelWidget != null)
+                          return;
+
+                      Vector2 size = player.GuiWidget.ActualSize;
+
+                      if (size.X < 400f || size.Y < 240f)
+                          return;
+
+                      state.Buttons.Clear();
+
+                      state.Panel = new CanvasWidget
+                      {
+                          Name = "SurvivalPlusWorldMap",
+                          Size = size,
+                          IsHitTestVisible = true,
+                          ClampToBounds = true
+                      };
+
+                      state.Surface = new MapSurface(
+                          this,
+                          state,
+                          size);
+
+                      state.Panel.AddChildren(
+                          state.Surface);
+
+                      state.Panel.SetWidgetPosition(
+                          state.Surface,
+                          Vector2.Zero);
+
+                      float scale = Math.Clamp(
+                          size.Y / 600f,
+                          0.65f,
+                          1.35f);
+
+                      float bw = 64f * scale;
+                      float bh = 50f * scale;
+                      float gap = 7f * scale;
+
+                      float right =
+                          size.X - bw - 18f * scale;
+
+                      float top = 13f * scale;
+
+                      MakeMapButton(
+                          state, "close", "X",
+                          right, top,
+                          bw, bh);
+
+                      MakeMapButton(
+                          state, "plus", "+",
+                          right, top + bh + gap,
+                          bw, bh);
+
+                      MakeMapButton(
+                          state, "minus", "-",
+                          right, top + (bh + gap) * 2,
+                          bw, bh);
+
+                      float navY = size.Y * 0.36f;
+
+                      MakeMapButton(
+                          state, "up", "N",
+                          right - bw - gap, navY,
+                          bw, bh);
+
+                      MakeMapButton(
+                          state, "left", "W",
+                          right - (bw + gap) * 2,
+                          navY + bh + gap,
+                          bw, bh);
+
+                      MakeMapButton(
+                          state, "right", "E",
+                          right,
+                          navY + bh + gap,
+                          bw, bh);
+
+                      MakeMapButton(
+                          state, "down", "S",
+                          right - bw - gap,
+                          navY + (bh + gap) * 2,
+                          bw, bh);
+
+                      MakeMapButton(
+                          state, "center", "CENTER",
+                          right - bw - gap,
+                          navY + (bh + gap) * 3,
+                          bw * 2 + gap,
+                          bh);
+
+                      float bottom =
+                          size.Y - bh - 14f * scale;
+
+                      float buttonWidth = Math.Min(
+                          125f * scale,
+                          (size.X - 60f) / 5f);
+
+                      string[] keys =
+                      {
+                          "add", "next", "name",
+                          "color", "delete"
+                      };
+
+                      string[] labels =
+                      {
+                          "+ WP", "NEXT", "NAME",
+                          "COLOR", "DELETE"
+                      };
+
+                      for (int i = 0; i < keys.Length; i++)
+                      {
+                          MakeMapButton(
+                              state,
+                              keys[i],
+                              labels[i],
+                              14f + i * (buttonWidth + gap),
+                              bottom,
+                              buttonWidth,
+                              bh);
+                      }
+
+                      CenterWorldMap(state);
+
+                      gui.ModalPanelWidget = state.Panel;
+                  }
+
+                  private static bool MapClicked(
+                      WorldMapState state,
+                      string key)
+                  {
+                      return state.Buttons.TryGetValue(
+                          key,
+                          out BitmapButtonWidget button)
+                          && button.IsClicked;
+                  }
+
+                  private static void AddMapWaypoint(
+                      WorldMapState state)
+                  {
+                      WaypointStorage storage = state.Storage;
+
+                      if (!storage.Writable)
+                      {
+                          state.Notify("STORAGE UNAVAILABLE");
+                          return;
+                      }
+
+                      if (storage.Points.Count >= MaximumWaypoints)
+                      {
+                          state.Notify("MAXIMUM 100 WAYPOINTS");
+                          return;
+                      }
+
+                      Vector3 position =
+                          state.Player.ComponentBody.Position;
+
+                      foreach (SavedWaypoint old
+                          in storage.Points)
+                      {
+                          if (MapDistance(old.Position, position) < 2f
+                              && MathF.Abs(
+                                  old.Position.Y - position.Y) < 2f)
+                          {
+                              state.Notify("WAYPOINT ALREADY EXISTS");
+                              return;
+                          }
+                      }
+
+                      int number = 1;
+
+                      while (storage.Points.Exists(
+                          p => p.Name == "WP" + number))
+                      {
+                          number++;
+                      }
+
+                      SavedWaypoint wp =
+                          new SavedWaypoint
+                          {
+                              Name = "WP" + number,
+                              Position = position,
+                              ColorIndex = 0
+                          };
+
+                      storage.Points.Add(wp);
+
+                      if (!storage.Save())
+                      {
+                          storage.Points.Remove(wp);
+                          state.Notify("SAVE FAILED");
+                          return;
+                      }
+
+                      storage.Selected =
+                          storage.Points.Count - 1;
+
+                      state.Notify(wp.Name + " SAVED");
+                  }
+
+                  private static void RenameMapWaypoint(
+                      WorldMapState state)
+                  {
+                      SavedWaypoint wp =
+                          state.Storage.Current;
+
+                      if (wp == null)
+                      {
+                          state.Notify("NO WAYPOINT");
+                          return;
+                      }
+
+                      if (!state.Storage.Writable)
+                      {
+                          state.Notify("STORAGE UNAVAILABLE");
+                          return;
+                      }
+
+                      state.Player.GameWidget.Input.EnterText(
+                          state.Player.GuiWidget,
+                          "Waypoint name",
+                          wp.Name,
+                          24,
+                          delegate(string text)
+                          {
+                              if (!state.Alive ||
+                                  string.IsNullOrWhiteSpace(text) ||
+                                  !state.Storage.Points.Contains(wp))
+                              {
+                                  return;
+                              }
+
+                              string name = text.Trim();
+
+                              if (name.Length > 24)
+                                  return;
+
+                              foreach (char c in name)
+                              {
+                                  if (char.IsControl(c))
+                                      return;
+                              }
+
+                              string original = wp.Name;
+
+                              wp.Name = name;
+
+                              if (!state.Storage.Save())
+                              {
+                                  wp.Name = original;
+                                  state.Notify("SAVE FAILED");
+                                  return;
+                              }
+
+                              state.Notify("RENAMED");
+                          });
+                  }
+
+                  private static void DeleteMapWaypoint(
+                      WorldMapState state)
+                  {
+                      WaypointStorage storage =
+                          state.Storage;
+
+                      SavedWaypoint wp = storage.Current;
+
+                      if (wp == null)
+                      {
+                          state.Notify("NO WAYPOINT");
+                          return;
+                      }
+
+                      long now = Environment.TickCount64;
+
+                      if (state.PendingDelete != wp ||
+                          now > state.DeleteUntil)
+                      {
+                          state.PendingDelete = wp;
+                          state.DeleteUntil = now + 3500;
+
+                          state.Notify(
+                              "PRESS DELETE AGAIN TO CONFIRM");
+
+                          return;
+                      }
+
+                      int index = storage.Selected;
+
+                      storage.Points.RemoveAt(index);
+
+                      if (!storage.Save())
+                      {
+                          storage.Points.Insert(index, wp);
+                          state.Notify("SAVE FAILED");
+                      }
+                      else
+                      {
+                          storage.Selected = 0;
+                          state.Notify("WAYPOINT DELETED");
+                      }
+
+                      state.PendingDelete = null;
+                      state.DeleteUntil = 0;
+                  }
+
+                  private static void HandleMapButtons(
+                      WorldMapState state)
+                  {
+                      if (MapClicked(state, "close"))
+                      {
+                          state.Close();
+                          return;
+                      }
+
+                      float movement = state.Range * 0.4f;
+
+                      bool refresh = false;
+
+                      if (MapClicked(state, "plus"))
+                      {
+                          state.RangeIndex =
+                              Math.Max(0, state.RangeIndex - 1);
+
+                          refresh = true;
+                      }
+
+                      if (MapClicked(state, "minus"))
+                      {
+                          state.RangeIndex = Math.Min(
+                              FullMapRanges.Length - 1,
+                              state.RangeIndex + 1);
+
+                          refresh = true;
+                      }
+
+                      if (MapClicked(state, "up"))
+                      {
+                          state.CenterZ -= movement;
+                          refresh = true;
+                      }
+
+                      if (MapClicked(state, "down"))
+                      {
+                          state.CenterZ += movement;
+                          refresh = true;
+                      }
+
+                      if (MapClicked(state, "left"))
+                      {
+                          state.CenterX -= movement;
+                          refresh = true;
+                      }
+
+                      if (MapClicked(state, "right"))
+                      {
+                          state.CenterX += movement;
+                          refresh = true;
+                      }
+
+                      if (MapClicked(state, "center"))
+                          CenterWorldMap(state);
+
+                      if (MapClicked(state, "add"))
+                          AddMapWaypoint(state);
+
+                      if (MapClicked(state, "name"))
+                          RenameMapWaypoint(state);
+
+                      if (MapClicked(state, "delete"))
+                          DeleteMapWaypoint(state);
+
+                      if (MapClicked(state, "next") &&
+                          state.Storage.Points.Count > 0)
+                      {
+                          state.Storage.Selected =
+                              (state.Storage.Selected + 1)
+                              % state.Storage.Points.Count;
+
+                          SavedWaypoint wp =
+                              state.Storage.Current;
+
+                          state.CenterX = wp.Position.X;
+                          state.CenterZ = wp.Position.Z;
+
+                          state.PendingDelete = null;
+
+                          refresh = true;
+                      }
+
+                      if (MapClicked(state, "color"))
+                      {
+                          SavedWaypoint wp =
+                              state.Storage.Current;
+
+                          if (wp != null)
+                          {
+                              int old = wp.ColorIndex;
+
+                              wp.ColorIndex =
+                                  (old + 1)
+                                  % WaypointColors.Length;
+
+                              if (!state.Storage.Save())
+                              {
+                                  wp.ColorIndex = old;
+                                  state.Notify("SAVE FAILED");
+                              }
+                              else
+                              {
+                                  state.Notify("COLOR SAVED");
+                              }
+                          }
+                      }
+
+                      if (refresh && state.Surface != null)
+                          state.Surface.NextRefresh = 0;
+                  }
+
+                  private void UpdateWorldMap(
+                      ComponentGui gui,
+                      ComponentPlayer player,
+                      bool visible)
+                  {
+                      if (player?.PlayerData == null ||
+                          player.GuiWidget == null ||
+                          player.ComponentBody == null)
+                      {
+                          return;
+                      }
+
+                      WorldMapState state =
+                          GetWorldMap(player);
+
+                      if (state.OpenButton == null)
+                      {
+                          state.OpenButton = CreateButton(
+                              "SurvivalPlusMapTouch",
+                              "",
+                              130f,
+                              130f,
+                              20f,
+                              20f,
+                              WidgetAlignment.Near);
+
+                          state.OpenButton.ColorTransform =
+                              new Color(0, 0, 0, 0);
+
+                          state.OpenButton.IsHitTestVisible =
+                              true;
+
+                          player.GuiWidget.AddChildren(
+                              state.OpenButton);
+                      }
+
+                      Vector2 size =
+                          player.GuiWidget.ActualSize;
+
+                      float screenSize =
+                          Math.Min(size.X, size.Y);
+
+                      float diameter =
+                          screenSize * 0.23f;
+
+                      float margin =
+                          screenSize * 25f / 720f;
+
+                      state.OpenButton.Size =
+                          new Vector2(diameter);
+
+                      state.OpenButton.Margin =
+                          new Vector2(margin);
+
+                      state.OpenButton.IsVisible = visible;
+
+                      if (state.Panel != null &&
+                          gui.ModalPanelWidget == state.Panel)
+                      {
+                          if (player.ComponentHealth.Health <= 0f)
+                          {
+                              state.Close();
+                              return;
+                          }
+
+                          HandleMapButtons(state);
+                          return;
+                      }
+
+                      if (visible &&
+                          state.OpenButton.IsClicked &&
+                          gui.ModalPanelWidget == null)
+                      {
+                          OpenWorldMap(state);
+                      }
+                  }
+
+                  private void DrawMiniWaypoints(
+                      FlatBatch2D batch,
+                      AdvancedMapState map,
+                      PlayerData data,
+                      Vector2 center,
+                      float radius,
+                      float unit)
+                  {
+                      if (!worldMaps.TryGetValue(
+                          data,
+                          out WorldMapState state))
+                      {
+                          return;
+                      }
+
+                      SavedWaypoint selected =
+                          state.Storage.Current;
+
+                      foreach (SavedWaypoint wp
+                          in state.Storage.Points)
+                      {
+                          bool focused = wp == selected;
+
+                          DrawMapPoint(
+                              batch,
+                              map,
+                              center,
+                              wp.Position,
+                              radius,
+                              (focused ? 5f : 3.4f) * unit,
+                              WaypointColors[wp.ColorIndex],
+                              focused);
+                      }
+                  }
+
+                  private void CleanupWorldMaps()
+                  {
+                      foreach (var pair in worldMaps)
+                          pair.Value.Remove();
+
+                      worldMaps.Clear();
+                  }
+              }
+          }
+          EOF
+
+      - name: Create Full Map renderer
+        run: |
+          cat > SurvivalPlus/MapSurface.cs <<'EOF'
+          using System;
+          using Engine;
+          using Engine.Graphics;
+          using Engine.Media;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class MapSurface : Widget
+                  {
+                      private const int Resolution = 72;
+
+                      private readonly Color[,] cells =
+                          new Color[Resolution, Resolution];
+
+                      private readonly SurvivalPlusLoader owner;
+                      private readonly WorldMapState state;
+                      private readonly Vector2 requestedSize;
+
+                      public long NextRefresh;
+
+                      public MapSurface(
+                          SurvivalPlusLoader owner,
+                          WorldMapState state,
+                          Vector2 size)
+                      {
+                          this.owner = owner;
+                          this.state = state;
+                          requestedSize = size;
+
+                          IsHitTestVisible = true;
+                          IsDrawRequired = true;
+                      }
+
+                      public override void MeasureOverride(
+                          Vector2 availableSize)
+                      {
+                          DesiredSize = requestedSize;
+                          IsDrawRequired = true;
+                      }
+
+                      private void RefreshTerrain(
+                          Terrain terrain)
+                      {
+                          long now = Environment.TickCount64;
+
+                          if (now < NextRefresh)
+                              return;
+
+                          NextRefresh = now + 1000;
+
+                          float step =
+                              state.Range * 2f / Resolution;
+
+                          for (int z = 0; z < Resolution; z++)
+                          {
+                              for (int x = 0; x < Resolution; x++)
+                              {
+                                  int wx = Terrain.ToCell(
+                                      state.CenterX -
+                                      state.Range +
+                                      (x + 0.5f) * step);
+
+                                  int wz = Terrain.ToCell(
+                                      state.CenterZ -
+                                      state.Range +
+                                      (z + 0.5f) * step);
+
+                                  cells[x, z] =
+                                      terrain.GetChunkAtCell(wx, wz)
+                                          == null
+                                      ? new Color(30, 39, 51)
+                                      : GetTerrainColor(
+                                          terrain,
+                                          wx,
+                                          wz);
+                              }
+                          }
+                      }
+
+                      private void DrawMarkerAt(
+                          FlatBatch2D batch,
+                          Vector2 center,
+                          float half,
+                          Vector3 world,
+                          float size,
+                          Color color)
+                      {
+                          float dx =
+                              (world.X - state.CenterX)
+                              / state.Range;
+
+                          float dz =
+                              (world.Z - state.CenterZ)
+                              / state.Range;
+
+                          if (MathF.Abs(dx) > 1f ||
+                              MathF.Abs(dz) > 1f)
+                              return;
+
+                          Vector2 p = center +
+                              new Vector2(
+                                  dx * half,
+                                  dz * half);
+
+                          batch.QueueDisc(
+                              p,
+                              new Vector2(size + 1.5f),
+                              0f,
+                              new Color(10, 16, 22),
+                              16);
+
+                          batch.QueueDisc(
+                              p,
+                              new Vector2(size),
+                              0f,
+                              color,
+                              16);
+                      }
+
+                      public override void Draw(
+                          Widget.DrawContext dc)
+                      {
+                          ComponentPlayer player = state.Player;
+
+                          if (player?.ComponentBody == null ||
+                              !state.Alive)
+                              return;
+
+                          Terrain terrain =
+                              player.m_subsystemTerrain?.Terrain;
+
+                          if (terrain == null)
+                              return;
+
+                          RefreshTerrain(terrain);
+
+                          float scale =
+                              Math.Max(GlobalScale, 0.01f);
+
+                          Vector2 a =
+                              WidgetToScreen(Vector2.Zero);
+
+                          Vector2 b =
+                              WidgetToScreen(ActualSize);
+
+                          float w = b.X - a.X;
+                          float h = b.Y - a.Y;
+
+                          if (w <= 0f || h <= 0f)
+                              return;
+
+                          float unit = Math.Clamp(
+                              h / 720f,
+                              0.6f,
+                              2.5f);
+
+                          FlatBatch2D batch =
+                              dc.PrimitivesRenderer2D.FlatBatch();
+
+                          BitmapFont bitmapFont =
+                              BitmapFont.DebugFont;
+
+                          FontBatch2D font =
+                              dc.PrimitivesRenderer2D.FontBatch(
+                                  bitmapFont, 1);
+
+                          batch.QueueQuad(
+                              a,
+                              b,
+                              0f,
+                              new Color(12, 20, 29, 245));
+
+                          float half =
+                              Math.Min(h * 0.34f, w * 0.30f);
+
+                          Vector2 center = a +
+                              new Vector2(
+                                  w * 0.43f,
+                                  h * 0.46f);
+
+                          Vector2 start =
+                              center - new Vector2(half);
+
+                          float pixel =
+                              half * 2f / Resolution;
+
+                          batch.QueueQuad(
+                              start - new Vector2(5f),
+                              center + new Vector2(half + 5f),
+                              0f,
+                              new Color(78, 116, 141));
+
+                          for (int z = 0; z < Resolution; z++)
+                          {
+                              for (int x = 0; x < Resolution; x++)
+                              {
+                                  Vector2 p = start +
+                                      new Vector2(
+                                          x * pixel,
+                                          z * pixel);
+
+                                  batch.QueueQuad(
+                                      p,
+                                      p + new Vector2(
+                                          pixel + 0.25f),
+                                      0f,
+                                      cells[x, z]);
+                              }
+                          }
+
+                          AdvancedMapState active =
+                              owner.GetMapState(
+                                  player.PlayerData);
+
+                          foreach (Vector3 death
+                              in active.DeathHistory)
+                          {
+                              DrawMarkerAt(
+                                  batch,
+                                  center,
+                                  half,
+                                  death,
+                                  4.5f * unit,
+                                  new Color(255, 65, 65));
+                          }
+
+                          DrawMarkerAt(
+                              batch,
+                              center,
+                              half,
+                              player.PlayerData.SpawnPosition,
+                              6f * unit,
+                              new Color(255, 215, 55));
+
+                          SavedWaypoint selected =
+                              state.Storage.Current;
+
+                          foreach (SavedWaypoint wp
+                              in state.Storage.Points)
+                          {
+                              DrawMarkerAt(
+                                  batch,
+                                  center,
+                                  half,
+                                  wp.Position,
+                                  wp == selected
+                                      ? 7f * unit
+                                      : 4.5f * unit,
+                                  WaypointColors[wp.ColorIndex]);
+                          }
+
+                          Vector3 pos =
+                              player.ComponentBody.Position;
+
+                          float px =
+                              (pos.X - state.CenterX)
+                              / state.Range;
+
+                          float pz =
+                              (pos.Z - state.CenterZ)
+                              / state.Range;
+
+                          if (MathF.Abs(px) <= 1f &&
+                              MathF.Abs(pz) <= 1f)
+                          {
+                              DrawPlayerArrow(
+                                  batch,
+                                  player.GameWidget.ActiveCamera,
+                                  center + new Vector2(
+                                      px * half,
+                                      pz * half),
+                                  10f * unit);
+                          }
+
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              "N",
+                              center - new Vector2(
+                                  0f, half + 15f * unit),
+                              1.15f * unit,
+                              new Color(255, 95, 95));
+
+                          string coords =
+                              $"X:{Terrain.ToCell(pos.X)}  " +
+                              $"Y:{Terrain.ToCell(pos.Y)}  " +
+                              $"Z:{Terrain.ToCell(pos.Z)}";
+
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              "WORLD MAP  |  " +
+                              coords + "  |  " +
+                              state.Range + "m",
+                              a + new Vector2(
+                                  w * 0.43f,
+                                  h * 0.044f),
+                              1.12f * unit,
+                              Color.White);
+
+                          string info =
+                              "WAYPOINTS: " +
+                              state.Storage.Points.Count +
+                              "/100";
+
+                          Color infoColor =
+                              new Color(110, 225, 255);
+
+                          if (selected != null)
+                          {
+                              int distance =
+                                  (int)MathF.Round(
+                                      MapDistance(
+                                          selected.Position,
+                                          pos));
+
+                              info =
+                                  selected.Name +
+                                  "  |  " +
+                                  distance + "m  |  " +
+                                  (state.Storage.Selected + 1) +
+                                  "/" +
+                                  state.Storage.Points.Count;
+
+                              infoColor =
+                                  WaypointColors[
+                                      selected.ColorIndex];
+                          }
+
+                          if (Environment.TickCount64 <
+                              state.MessageUntil)
+                          {
+                              info = state.Message;
+                              infoColor = Color.White;
+                          }
+
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              info,
+                              a + new Vector2(
+                                  w * 0.43f,
+                                  h * 0.85f),
+                              1.05f * unit,
+                              infoColor);
+
+                          if (!state.Storage.Writable)
+                          {
+                              DrawTextCentered(
+                                  font,
+                                  bitmapFont,
+                                  "WAYPOINT STORAGE OFF",
+                                  a + new Vector2(
+                                      w * 0.8f,
+                                      h * 0.84f),
+                                  unit,
+                                  new Color(255, 130, 80));
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Validate Dev2 integration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = "\n".join(
+              file.read_text(encoding="utf-8")
+              for file in Path("SurvivalPlus").glob("*.cs")
+          )
+
+          checks = {
+              "Stack 999": "MaxStackSize = 999",
+              "Vein Miner 30": "MaxVeinBlocks = 30",
+              "Death limit 3": "DeathHistory.Count > 3",
+              "Clean UI": "UpdateCleanUI",
+              "Full Map": "OpenWorldMap",
+              "Map renderer": "class MapSurface",
+              "Waypoint storage": "class WaypointStorage",
+              "Waypoint creation": "AddMapWaypoint",
+              "Waypoint rename": "RenameMapWaypoint",
+              "Waypoint deletion": "DeleteMapWaypoint",
+              "Waypoint colors": "WaypointColors",
+              "Mini Map integration": "DrawMiniWaypoints",
+              "Creature radar": "RefreshRadar",
+              "Keep XP": "ReduceLevelUponDeath",
+              "Keep Inventory": "DeadBeforeDrops"
+          }
+
+          for name, token in checks.items():
+              if token not in source:
+                  raise RuntimeError(
+                      "Missing source: " + name
+                  )
+              print("Found:", name)
+
+          if "DeathHistory.Count > 5" in source:
+              raise RuntimeError(
+                  "Old death history limit still exists"
+              )
+
+          print("Dev2 source checks completed")
+          PY
+
+      - name: Compile SurvivalPlus Dev2
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package SurvivalPlus Dev2
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha3.2-Dev2.scmod \
+            modinfo.json \
+            SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha3.2-Dev2.scmod
+
+          echo "## SurvivalPlus Alpha 3.2 Dev2" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Full Map" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Tap Mini Map to open" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Persistent waypoints" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Rename and recolor waypoints" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Maximum 100 waypoints" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Temporary death markers: 3" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Vein Miner 30" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Stack 999" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Alpha 3.1 UI preserved" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android testing required" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Download SurvivalPlus Dev2
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha32-Dev2
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Download complete Dev2 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha32-Dev2-Source
+          path: |
+            SurvivalPlus/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 30
