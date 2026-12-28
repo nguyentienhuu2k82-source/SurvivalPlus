@@ -1,4 +1,4 @@
-name: SurvivalPlus API Inspector
+name: SurvivalPlus API Methods
 
 on:
   push:
@@ -31,32 +31,51 @@ jobs:
           dotnet add Inspector/Inspector.csproj package SurvivalcraftAPI.Survivalcraft --version 1.8.1.2 --no-restore
           dotnet restore Inspector/Inspector.csproj
 
-      - name: Inspect API
+      - name: Extract API Methods
         run: |
           mkdir -p report
-          find ~/.nuget/packages/survivalcraftapi.* \
-            -iname "*.dll" > report/libraries.txt
 
-          cat report/libraries.txt
+          DLL=""
 
-          while IFS= read -r dll; do
-            ./tools/ilspycmd -l c "$dll" \
-              >> report/classes.txt || true
-          done < report/libraries.txt
+          while IFS= read -r file; do
+            ./tools/ilspycmd -l c "$file" > classes.txt
+            if grep -Fxq "Class Game.ModLoader" classes.txt; then
+              DLL="$file"
+              break
+            fi
+          done < <(find ~/.nuget/packages/survivalcraftapi.* -iname "*.dll")
 
-          grep -Ei 'ModLoader|ComponentHealth|ComponentLevel|ComponentInventory|ComponentPlayer|PlayerData|SubsystemTerrain|ComponentGui|ComponentClothing' \
-            report/classes.txt > report/important.txt || true
+          if [ -z "$DLL" ]; then
+            echo "Game library not found"
+            exit 1
+          fi
 
-          echo "=== SURVIVALPLUS API ==="
-          cat report/important.txt
+          echo "FOUND: $DLL"
 
-          echo "## SurvivalPlus API Report" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat report/important.txt >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          output="report/SurvivalPlus-Methods.txt"
 
-      - name: Save report
+          for cls in ModLoader ModsManager ComponentHealth ComponentInventory ComponentInventoryBase ComponentClothing ComponentLevel ComponentPlayer PlayerData ComponentGui SubsystemTerrain Terrain GameWidget ComponentCreature Camera
+          do
+            echo "Processing $cls"
+
+            echo "" >> "$output"
+            echo "===== $cls =====" >> "$output"
+
+            if ./tools/ilspycmd -t "Game.$cls" "$DLL" > temp.cs; then
+              grep -E '^[[:space:]]*(public|protected)[[:space:]]' temp.cs >> "$output" || true
+            else
+              echo "TYPE NOT FOUND" >> "$output"
+            fi
+          done
+
+          test -s "$output"
+
+          echo "=== REPORT COMPLETED ==="
+          wc -l "$output"
+
+      - name: Downloadable API Report
         uses: actions/upload-artifact@v4
         with:
-          name: SurvivalPlus-API
-          path: report/
+          name: SurvivalPlus-Methods
+          path: report/SurvivalPlus-Methods.txt
+          if-no-files-found: error
