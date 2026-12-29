@@ -1,0 +1,1286 @@
+name: SurvivalPlus Alpha 4.0 Build 1
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha40.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Find Alpha 3.2 Dev2 source
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          RUN_ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha32dev2.yml/runs?branch=main&status=success&per_page=30" \
+            --jq '.workflow_runs[0].id // empty')
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Dev2 successful build not found"
+            exit 1
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Previous build: $RUN_ID"
+
+      - name: Download Dev2 source
+        uses: actions/download-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha32-Dev2-Source
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          path: previous
+
+      - name: Prepare Alpha 4 project
+        run: |
+          mkdir -p SurvivalPlus/{Combat,Exploration,Fishing,Backpack,Models}
+          mkdir -p package output report
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          import json
+          import re
+
+          root = Path("previous")
+
+          required = [
+              "SurvivalPlusLoader.cs",
+              "AlphaFeatures.cs",
+              "CleanUI.cs",
+              "TouchControls.cs",
+              "AdvancedMap.cs",
+              "WorldMap.cs",
+              "MapSurface.cs",
+              "WaypointStorage.cs",
+              "SurvivalPlus.csproj",
+              "modinfo.json"
+          ]
+
+          for name in required:
+              matches = list(root.rglob(name))
+
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      "Missing or duplicate: " + name
+                  )
+
+              target = (
+                  Path("package") / name
+                  if name == "modinfo.json"
+                  else Path("SurvivalPlus") / name
+              )
+
+              shutil.copyfile(matches[0], target)
+              print("Imported:", name)
+
+          def replace_once(text, old, new):
+              if text.count(old) != 1:
+                  raise RuntimeError(
+                      "Unexpected source layout: " + old
+                  )
+
+              return text.replace(old, new, 1)
+
+          path = Path("SurvivalPlus/AdvancedMap.cs")
+          cs = path.read_text(encoding="utf-8")
+
+          cs = replace_once(
+              cs,
+              "renderer.Flush();",
+              "DrawMobHealthBars("
+              "player, camera, batch, font, "
+              "bitmapFont, screen, unit, now);"
+              "\n            renderer.Flush();"
+          )
+
+          cs = replace_once(
+              cs,
+              "advancedMaps.Clear();",
+              "advancedMaps.Clear();"
+              "\n            CleanupMobHealth();"
+          )
+
+          path.write_text(cs, encoding="utf-8")
+
+          path = Path("SurvivalPlus/SurvivalPlus.csproj")
+          cs = path.read_text(encoding="utf-8")
+
+          cs, count = re.subn(
+              r"<Version>[^<]+</Version>",
+              "<Version>0.4.0-alpha.1</Version>",
+              cs,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError("Project version missing")
+
+          path.write_text(cs, encoding="utf-8")
+
+          path = Path("package/modinfo.json")
+
+          info = json.loads(
+              path.read_text(encoding="utf-8")
+          )
+
+          info["Version"] = "0.4.0.1"
+
+          info["Description"] = (
+              "Alpha 4 Build 1 - Mob Health Bars, "
+              "Damage Indicators, Full Map, "
+              "Waypoints, Vein Miner 30, Stack 999"
+          )
+
+          path.write_text(
+              json.dumps(info, indent=2),
+              encoding="utf-8"
+          )
+
+          print("Alpha 4 project ready")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create Mob Health Bars
+        run: |
+          cat > SurvivalPlus/Combat/MobHealthBars.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Engine.Graphics;
+          using Engine.Media;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private const float HpRange = 20f;
+                  private const int MaxHealthBars = 12;
+
+                  private sealed class MobHealthState
+                  {
+                      public float LastHealth;
+                      public long LastSeen;
+                      public long VisibleUntil;
+                      public long EffectStart;
+                      public float HealthDelta;
+                  }
+
+                  private sealed class HpCandidate
+                  {
+                      public ComponentCreature Creature;
+                      public MobHealthState State;
+                      public Vector2 ScreenPosition;
+                      public float Distance;
+                      public bool Aimed;
+                  }
+
+                  private sealed class PlayerHealthRadar
+                  {
+                      public readonly Dictionary<
+                          ComponentCreature, MobHealthState>
+                          Mobs =
+                              new Dictionary<
+                                  ComponentCreature,
+                                  MobHealthState>();
+
+                      public readonly List<HpCandidate>
+                          Candidates =
+                              new List<HpCandidate>();
+
+                      public readonly List<ComponentCreature>
+                          Expired =
+                              new List<ComponentCreature>();
+
+                      public long NextCleanup;
+                  }
+
+                  private readonly Dictionary<
+                      PlayerData, PlayerHealthRadar>
+                      healthRadars =
+                          new Dictionary<
+                              PlayerData, PlayerHealthRadar>();
+
+                  private static Color GetMobHealthColor(
+                      float hp)
+                  {
+                      if (hp > 0.75f)
+                          return new Color(75, 225, 105);
+
+                      if (hp > 0.50f)
+                          return new Color(250, 215, 68);
+
+                      if (hp > 0.25f)
+                          return new Color(255, 143, 48);
+
+                      return new Color(247, 57, 66);
+                  }
+
+                  private static bool MobIsPredator(
+                      ComponentCreature creature)
+                  {
+                      CreatureCategory category =
+                          creature.Category;
+
+                      return
+                          (category &
+                              CreatureCategory.LandPredator) != 0
+                          ||
+                          (category &
+                              CreatureCategory.WaterPredator) != 0;
+                  }
+
+                  private static bool HasClearMobView(
+                      ComponentPlayer player,
+                      Camera camera,
+                      Vector3 target)
+                  {
+                      SubsystemTerrain terrain =
+                          player.m_subsystemTerrain;
+
+                      if (terrain == null)
+                          return false;
+
+                      TerrainRaycastResult? hit =
+                          terrain.Raycast(
+                              camera.ViewPosition,
+                              target,
+                              false,
+                              true,
+                              (value, distance) =>
+                              {
+                                  int id =
+                                      Terrain.ExtractContents(
+                                          value);
+
+                                  if (id == 0)
+                                      return false;
+
+                                  Block block =
+                                      BlocksManager.Blocks[id];
+
+                                  return block != null &&
+                                      block.IsCollidable_(value) &&
+                                      !block.IsTransparent_(value);
+                              });
+
+                      return !hit.HasValue;
+                  }
+
+                  private void DrawMobHealthBars(
+                      ComponentPlayer player,
+                      Camera camera,
+                      FlatBatch2D batch,
+                      FontBatch2D font,
+                      BitmapFont bitmapFont,
+                      Vector2 screen,
+                      float unit,
+                      long now)
+                  {
+                      if (player?.ComponentBody == null ||
+                          player.ComponentHealth.Health <= 0f)
+                      {
+                          return;
+                      }
+
+                      SubsystemBodies bodies =
+                          player.ComponentMiner
+                              ?.m_subsystemBodies;
+
+                      if (bodies == null)
+                          return;
+
+                      PlayerData data = player.PlayerData;
+
+                      if (!healthRadars.TryGetValue(
+                          data,
+                          out PlayerHealthRadar radar))
+                      {
+                          radar = new PlayerHealthRadar();
+                          healthRadars.Add(data, radar);
+                      }
+
+                      radar.Candidates.Clear();
+
+                      if (now >= radar.NextCleanup)
+                      {
+                          radar.NextCleanup = now + 3000;
+                          radar.Expired.Clear();
+
+                          foreach (var pair in radar.Mobs)
+                          {
+                              if (now - pair.Value.LastSeen > 8000)
+                              {
+                                  radar.Expired.Add(pair.Key);
+                              }
+                          }
+
+                          foreach (var mob in radar.Expired)
+                              radar.Mobs.Remove(mob);
+                      }
+
+                      Vector3 playerPos =
+                          player.ComponentBody.Position;
+
+                      foreach (ComponentBody body in bodies.Bodies)
+                      {
+                          if (body == null ||
+                              body == player.ComponentBody)
+                          {
+                              continue;
+                          }
+
+                          Vector3 difference =
+                              body.Position - playerPos;
+
+                          float d2 =
+                              difference.X * difference.X +
+                              difference.Y * difference.Y +
+                              difference.Z * difference.Z;
+
+                          if (d2 > HpRange * HpRange)
+                              continue;
+
+                          ComponentCreature mob =
+                              body.Entity.FindComponent<
+                                  ComponentCreature>(false);
+
+                          if (mob == null ||
+                              mob is ComponentPlayer ||
+                              mob.ComponentHealth == null)
+                          {
+                              continue;
+                          }
+
+                          float hp = Math.Clamp(
+                              mob.ComponentHealth.Health,
+                              0f,
+                              1f);
+
+                          if (hp <= 0f)
+                              continue;
+
+                          if (!radar.Mobs.TryGetValue(
+                              mob,
+                              out MobHealthState state))
+                          {
+                              state = new MobHealthState
+                              {
+                                  LastHealth = hp
+                              };
+
+                              radar.Mobs.Add(mob, state);
+                          }
+
+                          if (now - state.LastSeen > 1500)
+                              state.LastHealth = hp;
+
+                          state.LastSeen = now;
+
+                          float delta = hp - state.LastHealth;
+
+                          if (MathF.Abs(delta) >= 0.005f)
+                          {
+                              state.LastHealth = hp;
+                              state.HealthDelta = delta;
+                              state.EffectStart = now;
+
+                              if (delta < 0f)
+                                  state.VisibleUntil = now + 5000;
+                          }
+
+                          Vector3 bodyCenter =
+                              body.Position +
+                              new Vector3(
+                                  0f,
+                                  body.BoxSize.Y * 0.5f,
+                                  0f);
+
+                          Vector3 toMob =
+                              bodyCenter - camera.ViewPosition;
+
+                          Vector3 direction = camera.ViewDirection;
+
+                          float forward =
+                              toMob.X * direction.X +
+                              toMob.Y * direction.Y +
+                              toMob.Z * direction.Z;
+
+                          if (forward <= 0.2f)
+                              continue;
+
+                          Vector3 perpendicular =
+                              toMob - direction * forward;
+
+                          float aimDistance =
+                              perpendicular.X * perpendicular.X +
+                              perpendicular.Y * perpendicular.Y +
+                              perpendicular.Z * perpendicular.Z;
+
+                          float aimRadius = Math.Max(
+                              0.3f,
+                              body.BoxSize.X * 0.55f);
+
+                          bool aimed =
+                              aimDistance <=
+                              aimRadius * aimRadius;
+
+                          ComponentChaseBehavior chase =
+                              body.Entity.FindComponent<
+                                  ComponentChaseBehavior>(false);
+
+                          bool dangerous =
+                              MobIsPredator(mob) ||
+                              (chase != null &&
+                               chase.Target == player);
+
+                          if (!dangerous &&
+                              !aimed &&
+                              now > state.VisibleUntil)
+                          {
+                              continue;
+                          }
+
+                          Vector3 above =
+                              body.Position +
+                              new Vector3(
+                                  0f,
+                                  body.BoxSize.Y + 0.28f,
+                                  0f);
+
+                          Vector3 projected =
+                              camera.WorldToScreen(
+                                  above,
+                                  Matrix.Identity);
+
+                          if (!float.IsFinite(projected.X) ||
+                              !float.IsFinite(projected.Y))
+                          {
+                              continue;
+                          }
+
+                          if (projected.X < 5f ||
+                              projected.X > screen.X - 5f ||
+                              projected.Y < 25f * unit ||
+                              projected.Y > screen.Y - 25f * unit)
+                          {
+                              continue;
+                          }
+
+                          if (!HasClearMobView(
+                              player,
+                              camera,
+                              bodyCenter))
+                          {
+                              continue;
+                          }
+
+                          radar.Candidates.Add(
+                              new HpCandidate
+                              {
+                                  Creature = mob,
+                                  State = state,
+                                  ScreenPosition =
+                                      new Vector2(
+                                          projected.X,
+                                          projected.Y),
+                                  Distance = MathF.Sqrt(d2),
+                                  Aimed = aimed
+                              });
+                      }
+
+                      radar.Candidates.Sort(
+                          (a, b) =>
+                          {
+                              if (a.Aimed != b.Aimed)
+                                  return a.Aimed ? -1 : 1;
+
+                              return a.Distance.CompareTo(
+                                  b.Distance);
+                          });
+
+                      int count = Math.Min(
+                          MaxHealthBars,
+                          radar.Candidates.Count);
+
+                      for (int i = 0; i < count; i++)
+                      {
+                          HpCandidate candidate =
+                              radar.Candidates[i];
+
+                          ComponentCreature mob =
+                              candidate.Creature;
+
+                          MobHealthState state =
+                              candidate.State;
+
+                          Vector2 point =
+                              candidate.ScreenPosition;
+
+                          float hp = Math.Clamp(
+                              mob.ComponentHealth.Health,
+                              0f,
+                              1f);
+
+                          float sizeFactor =
+                              Math.Clamp(
+                                  1.15f -
+                                  candidate.Distance * 0.018f,
+                                  0.72f,
+                                  1.1f);
+
+                          float width =
+                              90f * unit * sizeFactor;
+
+                          float height =
+                              Math.Max(4f, 7f * unit);
+
+                          float half = width * 0.5f;
+
+                          Vector2 corner =
+                              point - new Vector2(half, 0f);
+
+                          batch.QueueQuad(
+                              corner - new Vector2(2f),
+                              corner +
+                                  new Vector2(
+                                      width + 2f,
+                                      height + 2f),
+                              0f,
+                              new Color(8, 11, 16, 220));
+
+                          batch.QueueQuad(
+                              corner,
+                              corner +
+                                  new Vector2(width, height),
+                              0f,
+                              new Color(62, 65, 72));
+
+                          batch.QueueQuad(
+                              corner,
+                              corner +
+                                  new Vector2(
+                                      hp * width,
+                                      height),
+                              0f,
+                              GetMobHealthColor(hp));
+
+                          string name =
+                              mob.DisplayName ?? "Mob";
+
+                          if (name.Length > 24)
+                              name = name.Substring(0, 24);
+
+                          int percent =
+                              Math.Clamp(
+                                  (int)MathF.Ceiling(
+                                      hp * 100f),
+                                  1,
+                                  100);
+
+                          string label =
+                              name + " " +
+                              percent + "%";
+
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              label,
+                              point - new Vector2(
+                                  0f,
+                                  11f * unit),
+                              0.9f * unit * sizeFactor,
+                              Color.White);
+
+                          long elapsed =
+                              now - state.EffectStart;
+
+                          if (state.EffectStart > 0 &&
+                              elapsed >= 0 &&
+                              elapsed < 800)
+                          {
+                              float progress =
+                                  elapsed / 800f;
+
+                              int alpha = Math.Clamp(
+                                  (int)(255f *
+                                      (1f - progress)),
+                                  0,
+                                  255);
+
+                              bool healing =
+                                  state.HealthDelta > 0f;
+
+                              Color effectColor =
+                                  healing
+                                  ? new Color(
+                                      80,
+                                      255,
+                                      105,
+                                      alpha)
+                                  : new Color(
+                                      255,
+                                      70,
+                                      65,
+                                      alpha);
+
+                              int amount = Math.Max(
+                                  1,
+                                  (int)MathF.Round(
+                                      MathF.Abs(
+                                          state.HealthDelta)
+                                      * 100f));
+
+                              string amountText =
+                                  (healing ? "+" : "-")
+                                  + amount + "%";
+
+                              float travel =
+                                  (30f + progress * 38f)
+                                  * unit;
+
+                              DrawTextCentered(
+                                  font,
+                                  bitmapFont,
+                                  amountText,
+                                  point - new Vector2(
+                                      0f,
+                                      travel),
+                                  1.15f * unit,
+                                  effectColor);
+                          }
+                      }
+                  }
+
+                  private void CleanupMobHealth()
+                  {
+                      healthRadars.Clear();
+                  }
+              }
+          }
+          EOF
+
+      - name: Create fishing foundation
+        run: |
+          cat > SurvivalPlus/Fishing/FishingRules.cs <<'EOF'
+          using System;
+
+          namespace SurvivalPlus
+          {
+              internal enum FishingTier
+              {
+                  Wood,
+                  Copper,
+                  Iron,
+                  Diamond
+              }
+
+              internal sealed class FishingRules
+              {
+                  public static readonly int[] Durability =
+                  {
+                      64, 128, 256, 512
+                  };
+
+                  public static readonly int[] MinWait =
+                  {
+                      10, 8, 5, 3
+                  };
+
+                  public static readonly int[] MaxWait =
+                  {
+                      25, 20, 15, 10
+                  };
+
+                  public static readonly int[] CastRange =
+                  {
+                      8, 12, 16, 20
+                  };
+
+                  public static readonly int[] TrapCapacity =
+                  {
+                      5, 10, 20
+                  };
+
+                  public static readonly int[] TrapDuration =
+                  {
+                      300, 180, 120
+                  };
+
+                  public static readonly int[] TrapDurability =
+                  {
+                      50, 100, 200
+                  };
+
+                  public static double CalculateWait(
+                      FishingTier tier,
+                      double randomValue,
+                      float baitBonus,
+                      bool raining)
+                  {
+                      int i = (int)tier;
+
+                      double value = Math.Clamp(
+                          randomValue,
+                          0d,
+                          1d);
+
+                      double seconds =
+                          MinWait[i] +
+                          (MaxWait[i] - MinWait[i]) * value;
+
+                      double speed =
+                          1d +
+                          Math.Clamp(baitBonus, 0f, 1f) +
+                          (raining ? 0.25d : 0d);
+
+                      return Math.Max(
+                          1.5d,
+                          seconds / speed);
+                  }
+
+                  public static int CalculateTrapCatch(
+                      int tier,
+                      double elapsedSeconds,
+                      int currentFish,
+                      int bait,
+                      int remainingUses)
+                  {
+                      if (tier < 0 || tier > 2 ||
+                          !double.IsFinite(elapsedSeconds) ||
+                          elapsedSeconds <= 0d)
+                      {
+                          return 0;
+                      }
+
+                      int room = Math.Max(
+                          0,
+                          TrapCapacity[tier] -
+                          Math.Max(0, currentFish));
+
+                      int available = Math.Min(
+                          room,
+                          Math.Min(
+                              Math.Max(0, bait),
+                              Math.Max(0, remainingUses)));
+
+                      return (int)Math.Min(
+                          available,
+                          Math.Floor(
+                              elapsedSeconds /
+                              TrapDuration[tier]));
+                  }
+              }
+          }
+          EOF
+
+      - name: Create backpack foundation
+        run: |
+          cat > SurvivalPlus/Backpack/BackpackRules.cs <<'EOF'
+          using System;
+
+          namespace SurvivalPlus
+          {
+              internal enum BackpackTier
+              {
+                  Cloth,
+                  Leather,
+                  Copper,
+                  Iron,
+                  Diamond
+              }
+
+              internal static class BackpackRules
+              {
+                  public const int StackLimit = 999;
+
+                  private static readonly int[] SlotCounts =
+                  {
+                      9, 18, 27, 36, 54
+                  };
+
+                  public static int GetCapacity(
+                      BackpackTier tier)
+                  {
+                      int i = (int)tier;
+
+                      if (i < 0 || i >= SlotCounts.Length)
+                          throw new ArgumentOutOfRangeException(
+                              nameof(tier));
+
+                      return SlotCounts[i];
+                  }
+
+                  public static bool CanUpgrade(
+                      BackpackTier current,
+                      BackpackTier next)
+                  {
+                      return
+                          (int)current >= 0 &&
+                          (int)next < SlotCounts.Length &&
+                          (int)next == (int)current + 1;
+                  }
+
+                  public static int GetAcceptedCount(
+                      int existing,
+                      int incoming,
+                      int itemLimit,
+                      bool isBackpack)
+                  {
+                      if (isBackpack ||
+                          existing < 0 ||
+                          incoming <= 0 ||
+                          itemLimit <= 0)
+                      {
+                          return 0;
+                      }
+
+                      int limit = Math.Min(
+                          StackLimit,
+                          itemLimit);
+
+                      return Math.Min(
+                          incoming,
+                          Math.Max(0, limit - existing));
+                  }
+              }
+          }
+          EOF
+
+      - name: Test fishing and backpack rules
+        run: |
+          mkdir -p RulesTest
+
+          cp SurvivalPlus/Fishing/FishingRules.cs RulesTest/
+          cp SurvivalPlus/Backpack/BackpackRules.cs RulesTest/
+
+          cat > RulesTest/RulesTest.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net9.0</TargetFramework>
+              <OutputType>Exe</OutputType>
+            </PropertyGroup>
+          </Project>
+          EOF
+
+          cat > RulesTest/Program.cs <<'EOF'
+          using System;
+          using SurvivalPlus;
+
+          static void Check(bool condition, string name)
+          {
+              if (!condition)
+                  throw new Exception(name);
+
+              Console.WriteLine("PASS: " + name);
+          }
+
+          Check(
+              BackpackRules.GetCapacity(
+                  BackpackTier.Diamond) == 54,
+              "Diamond backpack capacity");
+
+          Check(
+              BackpackRules.GetCapacity(
+                  BackpackTier.Cloth) == 9,
+              "Cloth backpack capacity");
+
+          Check(
+              BackpackRules.GetAcceptedCount(
+                  990, 25, 999, false) == 9,
+              "Stack limit 999");
+
+          Check(
+              BackpackRules.GetAcceptedCount(
+                  0, 1, 999, true) == 0,
+              "No nested backpacks");
+
+          Check(
+              BackpackRules.CanUpgrade(
+                  BackpackTier.Leather,
+                  BackpackTier.Copper),
+              "Backpack upgrade");
+
+          Check(
+              FishingRules.CalculateTrapCatch(
+                  0, 600, 0, 10, 50) == 2,
+              "Wood trap catch");
+
+          Check(
+              FishingRules.CalculateTrapCatch(
+                  2, 3600, 20, 30, 100) == 0,
+              "Full fishing trap");
+
+          Check(
+              FishingRules.CalculateTrapCatch(
+                  2, 3600, 0, 0, 100) == 0,
+              "No bait");
+
+          Check(
+              FishingRules.CalculateWait(
+                  FishingTier.Diamond,
+                  0,
+                  0,
+                  false) == 3,
+              "Diamond rod waiting time");
+
+          Console.WriteLine("All rule tests passed");
+          EOF
+
+          dotnet run --project RulesTest/RulesTest.csproj
+
+      - name: Compile Alpha 4 Build 1
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package Alpha 4 Build 1
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha4-Build1.scmod \
+            modinfo.json SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha4-Build1.scmod
+
+      - name: Download SurvivalPlus Alpha 4 Build 1
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Build1
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Save complete project source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Build1-Source
+          path: |
+            SurvivalPlus/**/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Install API development tools
+        if: always()
+        run: |
+          dotnet tool install --tool-path ./tools \
+            ilspycmd --version 9.1.0.7988
+
+      - name: Generate Alpha 4 development reference
+        if: always()
+        run: |
+          mkdir -p report
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import re
+
+          root = Path.home() / ".nuget/packages"
+          tool = "./tools/ilspycmd"
+
+          groups = {
+              "ITEMS": [
+                  "Block",
+                  "CubeBlock",
+                  "FlatBlock",
+                  "ToolBlock",
+                  "StickBlock",
+                  "WoodenPickaxeBlock",
+                  "BowBlock",
+                  "ChestBlock",
+                  "ClothingBlock",
+                  "FishBlock",
+                  "RawFishBlock",
+                  "WaterBlock",
+                  "MagmaBlock",
+                  "BlocksManager",
+                  "SubsystemBlocksManager",
+                  "ModEntity"
+              ],
+              "CRAFTING": [
+                  "CraftingRecipe",
+                  "CraftingRecipesManager",
+                  "ComponentCraftingTable",
+                  "RecipaediaScreen",
+                  "RecipaediaRecipesScreen"
+              ],
+              "INVENTORY": [
+                  "IInventory",
+                  "ComponentInventoryBase",
+                  "ComponentChest",
+                  "ComponentBlockEntity",
+                  "SubsystemBlockEntities",
+                  "InventoryWidget",
+                  "InventorySlotWidget",
+                  "ChestWidget",
+                  "GridPanelWidget",
+                  "ShortInventoryWidget",
+                  "SubsystemPickables",
+                  "WorldItem"
+              ],
+              "MODELS": [
+                  "BlockMesh",
+                  "ComponentModel",
+                  "ComponentHumanModel",
+                  "ComponentCreatureModel",
+                  "SubsystemModelsRenderer",
+                  "PrimitivesRenderer3D",
+                  "FlatBatch3D",
+                  "TexturedBatch3D",
+                  "Model",
+                  "ModelMesh",
+                  "ModelBone",
+                  "DrawBlockEnvironmentData"
+              ],
+              "FISHING": [
+                  "SubsystemBlockBehavior",
+                  "SubsystemBowBlockBehavior",
+                  "SubsystemChestBlockBehavior",
+                  "SubsystemWeather",
+                  "SubsystemTime",
+                  "SubsystemGameInfo",
+                  "SubsystemParticles",
+                  "SubsystemAudio",
+                  "ComponentMiner",
+                  "ComponentLevel"
+              ],
+              "MAP": [
+                  "Widget",
+                  "WidgetInput",
+                  "TouchLocation",
+                  "TouchLocationState",
+                  "TouchInput",
+                  "ComponentGui",
+                  "CanvasWidget",
+                  "ContainerWidget",
+                  "DialogsManager",
+                  "Dialog",
+                  "Camera",
+                  "TerrainChunk",
+                  "TerrainChunkState",
+                  "Terrain",
+                  "Storage"
+              ]
+          }
+
+          wanted = {
+              name
+              for names in groups.values()
+              for name in names
+          }
+
+          found = {}
+
+          for dll in sorted(
+              root.glob("survivalcraftapi.*/**/*.dll")
+          ):
+              for kind in ["c", "s", "e", "i"]:
+                  r = subprocess.run(
+                      [tool, "-l", kind, str(dll)],
+                      capture_output=True,
+                      text=True
+                  )
+
+                  for line in r.stdout.splitlines():
+                      parts = line.split()
+
+                      if len(parts) < 2:
+                          continue
+
+                      full = parts[-1]
+                      short = full.split(".")[-1]
+
+                      if short in wanted:
+                          found.setdefault(
+                              short,
+                              (str(dll), full)
+                          )
+
+          details = {
+              "ModEntity": [
+                  "HandleAssembly(",
+                  "LoadBlocksData("
+              ],
+              "BlocksManager": [
+                  "AllocateBlock(",
+                  "DamageItem("
+              ],
+              "ComponentGui": [
+                  "ModalPanelWidget",
+                  "ControlsContainerWidget"
+              ],
+              "ComponentInventoryBase": [
+                  "override void Save(",
+                  "override void Load("
+              ],
+              "CraftingRecipesManager": [
+                  "DecodeIngredient(",
+                  "MatchRecipe("
+              ],
+              "BowBlock": [
+                  "GetCreativeValues(",
+                  "DrawBlock("
+              ],
+              "ChestBlock": [
+                  "GetPlacementValue("
+              ],
+              "SubsystemGameInfo": [
+                  "DirectoryName"
+              ]
+          }
+
+          file = Path(
+              "report/SurvivalPlus-Alpha4-API.txt"
+          )
+
+          with file.open("w", encoding="utf-8") as out:
+              out.write(
+                  "SURVIVALPLUS ALPHA 4 API 1.8.1.2\n"
+              )
+
+              for group, names in groups.items():
+                  out.write(
+                      "\n######## " + group + " ########\n"
+                  )
+
+                  for name in names:
+                      out.write(
+                          "\n===== " + name + " =====\n"
+                      )
+
+                      print("Reading:", name, flush=True)
+
+                      if name not in found:
+                          out.write("NOT FOUND\n")
+                          continue
+
+                      dll, full = found[name]
+
+                      out.write("TYPE: " + full + "\n")
+
+                      r = subprocess.run(
+                          [tool, "-t", full, dll],
+                          capture_output=True,
+                          text=True
+                      )
+
+                      if r.returncode != 0:
+                          out.write("READ ERROR\n")
+                          continue
+
+                      source = r.stdout
+                      lines = source.splitlines()
+
+                      if name in [
+                          "IInventory",
+                          "TouchLocationState",
+                          "TerrainChunkState"
+                      ]:
+                          out.write(source + "\n")
+                          continue
+
+                      for line in lines:
+                          text = line.strip()
+
+                          if re.match(
+                              r"^(public|protected)\s+",
+                              text
+                          ):
+                              out.write(text + "\n")
+
+                      selected = set()
+
+                      for i, line in enumerate(lines):
+                          if any(
+                              key in line
+                              for key in details.get(
+                                  name, []
+                              )
+                          ):
+                              selected.update(
+                                  range(
+                                      max(0, i - 4),
+                                      min(len(lines), i + 26)
+                                  )
+                              )
+
+                      previous = -2
+
+                      for i in sorted(selected):
+                          if i != previous + 1:
+                              out.write("\n---\n")
+
+                          out.write(
+                              str(i + 1) +
+                              ": " +
+                              lines[i] + "\n"
+                          )
+
+                          previous = i
+
+              out.write("\nMISSING TYPES:\n")
+
+              for name in sorted(wanted - set(found)):
+                  out.write(name + "\n")
+
+          print("Types found:", len(found))
+
+          if not found:
+              raise RuntimeError("API inspection failed")
+          PY
+
+      - name: Download Alpha 4 development reference
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-API
+          path: report/*.txt
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Build summary
+        if: success()
+        run: |
+          echo "## SurvivalPlus Alpha 4 Build 1" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Dev2 gameplay imported" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Mob health bars" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Damage and healing indicators" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Fishing foundation and tests" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Backpack foundation and tests" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android testing required" >> "$GITHUB_STEP_SUMMARY"
