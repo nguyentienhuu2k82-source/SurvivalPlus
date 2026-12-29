@@ -1,0 +1,121 @@
+name: SurvivalPlus Alpha 4 Auto Fix
+
+on:
+  push:
+    paths:
+      - '.github/workflows/fix40.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Download original source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha40full.yml/runs?branch=main&per_page=50" \
+            --jq '[.workflow_runs[] | select(.head_sha | startswith("a3fea92"))][0].id // empty')
+
+          test -n "$ID"
+
+          gh run download "$ID" \
+            --repo "$REPO" \
+            --name SurvivalPlus-Alpha4-Integrated-Source \
+            --dir source
+
+      - name: Auto fix backpack errors
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          files = list(Path("source").rglob("PlayerPack.cs"))
+          assert len(files) == 1, "PlayerPack.cs not found"
+
+          file = files[0]
+          code = file.read_text()
+
+          fixes = {
+              "slot.GameWidget =":
+              "slot.m_gameWidget =",
+
+              "slot.DragHostWidget =":
+              "slot.m_dragHostWidget ="
+          }
+
+          for old, new in fixes.items():
+              assert old in code, old
+              code = code.replace(old, new)
+              print("FIXED:", old)
+
+          code = code.replace("KE0 NGAY!", "KEO NGAY!")
+
+          file.write_text(code)
+
+          print("Backpack fix completed")
+          PY
+
+      - name: Compile SurvivalPlus
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          PROJECT=$(find source -name SurvivalPlus.csproj -print -quit)
+
+          test -n "$PROJECT"
+
+          dotnet build "$PROJECT" \
+            -c Release \
+            -o compiled
+
+      - name: Package SurvivalPlus
+        run: |
+          mkdir -p package output
+
+          INFO=$(find source -name modinfo.json -print -quit)
+
+          cp "$INFO" package/modinfo.json
+          cp compiled/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha4-Fixed.scmod \
+            SurvivalPlus.dll modinfo.json
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha4-Fixed.scmod
+
+      - name: Download fixed mod
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Fixed
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Download fixed source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Fixed-Source
+          path: |
+            source/**/*.cs
+            source/**/*.csproj
+            source/**/modinfo.json
+            !source/**/obj/**
+            !source/**/bin/**
+          if-no-files-found: warn
+          retention-days: 60
