@@ -1,0 +1,2259 @@
+name: SurvivalPlus Alpha 4 Integrated Preview
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha40full.yml'
+      - '.github/workflows/alpha40full.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Find verified Build 2
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          RUN_ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha40b2.yml/runs?branch=main&status=success&per_page=50" \
+            --jq '[.workflow_runs[] | select(.head_sha | startswith("66c4a1a"))][0].id // empty')
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Build 2 source run unavailable"
+            exit 1
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Using Build 2 run $RUN_ID"
+
+      - name: Download Build 2 source
+        uses: actions/download-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Build2-Source
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          path: previous
+
+      - name: Integrate Alpha 4 modules
+        run: |
+          mkdir -p SurvivalPlus/Exploration
+          mkdir -p SurvivalPlus/Fishing
+          mkdir -p SurvivalPlus/Backpack
+          mkdir -p package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          import re
+          import json
+
+          root = Path("previous")
+          target = Path("SurvivalPlus")
+
+          projects = list(root.rglob("SurvivalPlus.csproj"))
+          if len(projects) != 1:
+              raise RuntimeError("Expected one Build 2 project")
+
+          source = projects[0].parent
+
+          for file in source.rglob("*"):
+              if not file.is_file():
+                  continue
+
+              rel = file.relative_to(source)
+
+              if any(p in ("bin","obj",".git") for p in rel.parts):
+                  continue
+
+              if file.suffix not in (".cs",".csproj"):
+                  continue
+
+              dest = target / rel
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(file, dest)
+              print("Imported:", rel)
+
+          def change(filename, old, new):
+              path = target / filename
+              text = path.read_text(encoding="utf-8")
+
+              if text.count(old) != 1:
+                  raise RuntimeError(
+                      "Source mismatch in " + filename +
+                      ": " + old
+                  )
+
+              path.write_text(
+                  text.replace(old, new, 1),
+                  encoding="utf-8"
+              )
+
+          required = [
+              "AdvancedMap.cs",
+              "AlphaFeatures.cs",
+              "CleanUI.cs",
+              "ExplorationHUD.cs",
+              "MapSurface.cs",
+              "SurvivalPlusLoader.cs",
+              "TouchControls.cs",
+              "WaypointStorage.cs",
+              "WorldMap.cs",
+              "Combat/MobHealthBars.cs",
+              "Fishing/FishingRules.cs",
+              "Backpack/BackpackRules.cs"
+          ]
+
+          for file in required:
+              if not (target / file).is_file():
+                  raise RuntimeError("Missing module: " + file)
+
+          project = target / "SurvivalPlus.csproj"
+
+          cs = project.read_text(encoding="utf-8")
+          cs, n = re.subn(
+              r"<Version>[^<]*</Version>",
+              "<Version>0.4.0-preview.3</Version>",
+              cs,
+              count=1
+          )
+
+          if n != 1:
+              raise RuntimeError("Project version missing")
+
+          project.write_text(cs, encoding="utf-8")
+
+          infos = list(root.rglob("modinfo.json"))
+          if len(infos) != 1:
+              raise RuntimeError("modinfo.json missing")
+
+          info = json.loads(
+              infos[0].read_text(encoding="utf-8")
+          )
+
+          info["Version"] = "0.4.0.3"
+          info["Description"] = (
+              "Alpha 4 Integrated Preview - "
+              "Exploration, Cave Map, Ore Radar, "
+              "Fishing Prototype, Player Pack Prototype, "
+              "Mob HP, Waypoints, VM30 and Stack999"
+          )
+
+          Path("package/modinfo.json").write_text(
+              json.dumps(info, indent=2),
+              encoding="utf-8"
+          )
+
+          change(
+              "TouchControls.cs",
+              "UpdateExplorationHUD(gui, player);",
+              "UpdateExplorationHUD(gui, player);\n"
+              "            UpdateAdventure(gui, player, visible);"
+          )
+
+          change(
+              "AdvancedMap.cs",
+              "CleanupWorldMaps();",
+              "CleanupWorldMaps();\n"
+              "            CleanupAdventure();"
+          )
+
+          change(
+              "AdvancedMap.cs",
+              "DrawMiniWaypoints(batch, state, data, center, radius, unit);",
+              "DrawAdventure(player, state, batch, font, bitmapFont, "
+              "screen, center, radius, unit, now);\n"
+              "            DrawMiniWaypoints(batch, state, data, "
+              "center, radius, unit);"
+          )
+
+          change(
+              "AdvancedMap.cs",
+              "public int ZoomIndex = 1;",
+              "public int ZoomIndex = 1;\n"
+              "            public bool CaveView;\n"
+              "            public int CaveY;"
+          )
+
+          path = target / "AdvancedMap.cs"
+          cs = path.read_text(encoding="utf-8")
+
+          cs, n = re.subn(
+              r"GetTerrainColor\(\s*terrain,\s*worldX,\s*worldZ\);",
+              "state.CaveView ? "
+              "CaveColor(terrain, worldX, state.CaveY, worldZ) "
+              ": GetTerrainColor(terrain, worldX, worldZ);",
+              cs,
+              count=1
+          )
+
+          if n != 1:
+              raise RuntimeError("Mini Map sampling not found")
+
+          path.write_text(cs, encoding="utf-8")
+
+          path = target / "MapSurface.cs"
+          cs = path.read_text(encoding="utf-8")
+
+          begin = cs.index(
+              "TerrainChunk chunk ="
+          )
+
+          end = cs.index(
+              "\n                    }",
+              begin
+          )
+
+          cs = (
+              cs[:begin] +
+              "cells[x, z] = owner.GetExploredColor("
+              "state.Player, terrain, wx, wz);"
+              + cs[end:]
+          )
+
+          path.write_text(cs, encoding="utf-8")
+
+          change(
+              "WorldMap.cs",
+              "CenterWorldMap(state);\n\n"
+              "            gui.ModalPanelWidget = state.Panel;",
+              "CreateAdventureButtons(state, size);\n"
+              "            CenterWorldMap(state);\n\n"
+              "            gui.ModalPanelWidget = state.Panel;"
+          )
+
+          change(
+              "WorldMap.cs",
+              "HandleMapButtons(state);",
+              "HandleAdventureButtons(state);\n"
+              "                HandleMapButtons(state);"
+          )
+
+          print("Integrated exploration and gameplay hooks")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create exploration and navigation system
+        run: |
+          cat > SurvivalPlus/Exploration/Adventure.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Engine.Graphics;
+          using Engine.Media;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class AdventureState
+                  {
+                      public int Mode;
+                      public bool OreEnabled;
+                      public bool TrailEnabled = true;
+                      public bool LavaWarning = true;
+                      public bool Underground;
+                      public bool WasUnderground;
+                      public bool Initialized;
+
+                      public Vector3? Entrance;
+
+                      public readonly List<Vector3> Trail =
+                          new List<Vector3>();
+
+                      public readonly List<Vector3> Ores =
+                          new List<Vector3>();
+
+                      public readonly List<Vector3> ScanningOres =
+                          new List<Vector3>();
+
+                      public Point3 ScanOrigin;
+                      public int ScanIndex;
+
+                      public long NextScan;
+                      public long NextUpdate;
+                      public long LavaUntil;
+                      public long NextLavaCheck;
+                      public long NextSave;
+                      public long NextMapSample;
+
+                      public ExploreCache Cache =
+                          new ExploreCache();
+
+                      public FishingSession Fishing =
+                          new FishingSession();
+
+                      public PlayerPack Pack =
+                          new PlayerPack();
+
+                      public BitmapButtonWidget FishButton;
+                      public BitmapButtonWidget PackButton;
+                      public ContainerWidget Parent;
+
+                      public int SampleRow;
+                      public int SampleX;
+                      public int SampleZ;
+
+                      public void RemoveButtons()
+                      {
+                          if (FishButton?.ParentWidget != null)
+                              FishButton.ParentWidget
+                                  .RemoveChildren(FishButton);
+
+                          if (PackButton?.ParentWidget != null)
+                              PackButton.ParentWidget
+                                  .RemoveChildren(PackButton);
+
+                          FishButton = null;
+                          PackButton = null;
+                          Parent = null;
+                      }
+                  }
+
+                  private readonly Dictionary<
+                      PlayerData, AdventureState>
+                      adventures =
+                          new Dictionary<
+                              PlayerData, AdventureState>();
+
+                  private AdventureState Adventure(
+                      ComponentPlayer player)
+                  {
+                      PlayerData data = player.PlayerData;
+
+                      if (!adventures.TryGetValue(
+                          data,
+                          out AdventureState state))
+                      {
+                          state = new AdventureState();
+
+                          state.Cache.Load(data);
+                          state.Pack.Load(data);
+
+                          adventures.Add(data, state);
+                      }
+
+                      return state;
+                  }
+
+                  private static bool ValidMapCell(
+                      Terrain terrain,
+                      int x,
+                      int z)
+                  {
+                      TerrainChunk chunk =
+                          terrain.GetChunkAtCell(x, z);
+
+                      return chunk != null &&
+                          chunk.State == TerrainChunkState.Valid;
+                  }
+
+                  private static Color CaveColor(
+                      Terrain terrain,
+                      int x,
+                      int y,
+                      int z)
+                  {
+                      if (!ValidMapCell(terrain, x, z))
+                          return new Color(21, 27, 37);
+
+                      y = Math.Clamp(y, 1, 253);
+
+                      int feet =
+                          terrain.GetCellContents(x, y, z);
+
+                      int head =
+                          terrain.GetCellContents(x, y + 1, z);
+
+                      int floor =
+                          terrain.GetCellContents(x, y - 1, z);
+
+                      if (feet == MagmaBlock.Index ||
+                          floor == MagmaBlock.Index)
+                          return new Color(255, 68, 25);
+
+                      if (feet == WaterBlock.Index ||
+                          floor == WaterBlock.Index)
+                          return new Color(48, 135, 235);
+
+                      if (feet == 0 && head == 0)
+                      {
+                          return floor == 0
+                              ? new Color(105, 115, 130)
+                              : new Color(201, 206, 215);
+                      }
+
+                      return new Color(48, 51, 59);
+                  }
+
+                  private Color GetExploredColor(
+                      ComponentPlayer player,
+                      Terrain terrain,
+                      int x,
+                      int z)
+                  {
+                      AdventureState state =
+                          Adventure(player);
+
+                      if (state.Underground)
+                      {
+                          return CaveColor(
+                              terrain,
+                              x,
+                              Terrain.ToCell(
+                                  player.ComponentBody.Position.Y),
+                              z);
+                      }
+
+                      if (ValidMapCell(terrain, x, z))
+                          return GetTerrainColor(terrain, x, z);
+
+                      return state.Cache.Get(x, z);
+                  }
+
+                  private void CreateAdventureButtons(
+                      WorldMapState map,
+                      Vector2 size)
+                  {
+                      AdventureState state =
+                          Adventure(map.Player);
+
+                      float scale = Math.Clamp(
+                          size.Y / 600f,
+                          0.6f,
+                          1.2f);
+
+                      float w = 115f * scale;
+                      float h = 45f * scale;
+                      float gap = 7f * scale;
+
+                      string[] names =
+                      {
+                          "mode", "ore", "trail", "lava"
+                      };
+
+                      string[] labels =
+                      {
+                          state.Mode == 0
+                              ? "AUTO"
+                              : state.Mode == 1
+                                  ? "SURFACE"
+                                  : "CAVE",
+
+                          state.OreEnabled
+                              ? "ORE ON"
+                              : "ORE OFF",
+
+                          state.TrailEnabled
+                              ? "TRAIL ON"
+                              : "TRAIL OFF",
+
+                          state.LavaWarning
+                              ? "LAVA ON"
+                              : "LAVA OFF"
+                      };
+
+                      for (int i = 0; i < names.Length; i++)
+                      {
+                          MakeMapButton(
+                              map,
+                              names[i],
+                              labels[i],
+                              14f,
+                              size.Y * 0.16f +
+                                  i * (h + gap),
+                              w,
+                              h);
+                      }
+                  }
+
+                  private void HandleAdventureButtons(
+                      WorldMapState map)
+                  {
+                      AdventureState state =
+                          Adventure(map.Player);
+
+                      if (MapClicked(map, "mode"))
+                      {
+                          state.Mode = (state.Mode + 1) % 3;
+
+                          map.Buttons["mode"].Text =
+                              state.Mode == 0
+                                  ? "AUTO"
+                                  : state.Mode == 1
+                                      ? "SURFACE"
+                                      : "CAVE";
+
+                          state.NextUpdate = 0;
+                          map.Surface.NextRefresh = 0;
+                      }
+
+                      if (MapClicked(map, "ore"))
+                      {
+                          state.OreEnabled = !state.OreEnabled;
+
+                          map.Buttons["ore"].Text =
+                              state.OreEnabled
+                                  ? "ORE ON"
+                                  : "ORE OFF";
+
+                          state.ScanIndex = 0;
+                          state.Ores.Clear();
+                          state.ScanningOres.Clear();
+                      }
+
+                      if (MapClicked(map, "trail"))
+                      {
+                          state.TrailEnabled =
+                              !state.TrailEnabled;
+
+                          map.Buttons["trail"].Text =
+                              state.TrailEnabled
+                                  ? "TRAIL ON"
+                                  : "TRAIL OFF";
+                      }
+
+                      if (MapClicked(map, "lava"))
+                      {
+                          state.LavaWarning =
+                              !state.LavaWarning;
+
+                          map.Buttons["lava"].Text =
+                              state.LavaWarning
+                                  ? "LAVA ON"
+                                  : "LAVA OFF";
+
+                          state.LavaUntil = 0;
+                      }
+                  }
+
+                  private static void ScanOre(
+                      AdventureState state,
+                      Terrain terrain,
+                      Vector3 position,
+                      long now)
+                  {
+                      if (!state.OreEnabled ||
+                          now < state.NextScan)
+                          return;
+
+                      state.NextScan = now + 35;
+
+                      if (state.ScanIndex == 0)
+                      {
+                          state.ScanOrigin =
+                              Terrain.ToCell(position);
+
+                          state.ScanningOres.Clear();
+                      }
+
+                      for (int i = 0;
+                           i < 512 &&
+                           state.ScanIndex < 15625;
+                           i++)
+                      {
+                          int index = state.ScanIndex++;
+
+                          int dx = index % 25 - 12;
+                          int dz = index / 25 % 25 - 12;
+                          int dy = index / 625 - 12;
+
+                          if (dx * dx + dy * dy +
+                              dz * dz > 144)
+                              continue;
+
+                          int x = state.ScanOrigin.X + dx;
+                          int y = state.ScanOrigin.Y + dy;
+                          int z = state.ScanOrigin.Z + dz;
+
+                          if (y <= 0 || y >= 255 ||
+                              !ValidMapCell(terrain, x, z))
+                              continue;
+
+                          int id =
+                              terrain.GetCellContents(x, y, z);
+
+                          if (id == 0)
+                              continue;
+
+                          Block block =
+                              BlocksManager.Blocks[id];
+
+                          if (block == null)
+                              continue;
+
+                          if (block.GetType().Name.EndsWith(
+                              "OreBlock",
+                              StringComparison.Ordinal))
+                          {
+                              state.ScanningOres.Add(
+                                  new Vector3(
+                                      x + 0.5f,
+                                      y + 0.5f,
+                                      z + 0.5f));
+                          }
+                      }
+
+                      if (state.ScanIndex >= 15625)
+                      {
+                          state.ScanIndex = 0;
+
+                          state.ScanningOres.Sort(
+                              (a, b) =>
+                                  DistanceSquared(a, position)
+                                  .CompareTo(
+                                      DistanceSquared(
+                                          b, position)));
+
+                          state.Ores.Clear();
+
+                          int count = Math.Min(
+                              36,
+                              state.ScanningOres.Count);
+
+                          for (int i = 0; i < count; i++)
+                              state.Ores.Add(
+                                  state.ScanningOres[i]);
+                      }
+                  }
+
+                  private static float DistanceSquared(
+                      Vector3 a,
+                      Vector3 b)
+                  {
+                      Vector3 d = a - b;
+
+                      return d.X * d.X +
+                          d.Y * d.Y +
+                          d.Z * d.Z;
+                  }
+
+                  private static void ScanLava(
+                      AdventureState state,
+                      Terrain terrain,
+                      Vector3 position,
+                      long now)
+                  {
+                      if (!state.LavaWarning ||
+                          now < state.NextLavaCheck)
+                          return;
+
+                      state.NextLavaCheck = now + 600;
+
+                      Point3 p = Terrain.ToCell(position);
+
+                      for (int x = -4; x <= 4; x++)
+                      {
+                          for (int z = -4; z <= 4; z++)
+                          {
+                              if (!ValidMapCell(
+                                  terrain,
+                                  p.X + x,
+                                  p.Z + z))
+                              {
+                                  continue;
+                              }
+
+                              for (int y = -4; y <= 4; y++)
+                              {
+                                  if (x * x + y * y +
+                                      z * z > 16)
+                                      continue;
+
+                                  int height = p.Y + y;
+
+                                  if (height < 0 ||
+                                      height > 255)
+                                      continue;
+
+                                  if (terrain.GetCellContents(
+                                      p.X + x,
+                                      height,
+                                      p.Z + z)
+                                      == MagmaBlock.Index)
+                                  {
+                                      state.LavaUntil =
+                                          now + 1100;
+
+                                      return;
+                                  }
+                              }
+                          }
+                      }
+                  }
+
+                  private void UpdateAdventure(
+                      ComponentGui gui,
+                      ComponentPlayer player,
+                      bool visible)
+                  {
+                      if (player?.ComponentBody == null ||
+                          player.ComponentHealth == null)
+                          return;
+
+                      Terrain terrain =
+                          player.m_subsystemTerrain?.Terrain;
+
+                      if (terrain == null)
+                          return;
+
+                      AdventureState state =
+                          Adventure(player);
+
+                      UpdateAdventureButtons(
+                          state, player, gui, visible);
+
+                      long now = Environment.TickCount64;
+
+                      Vector3 position =
+                          player.ComponentBody.Position;
+
+                      if (player.ComponentHealth.Health <= 0f)
+                      {
+                          state.Fishing.Active = false;
+                          return;
+                      }
+
+                      ScanOre(
+                          state, terrain, position, now);
+
+                      ScanLava(
+                          state, terrain, position, now);
+
+                      if (now >= state.NextUpdate)
+                      {
+                          state.NextUpdate = now + 350;
+
+                          Point3 p = Terrain.ToCell(position);
+
+                          if (ValidMapCell(
+                              terrain, p.X, p.Z))
+                          {
+                              int top =
+                                  terrain.GetTopHeight(
+                                      p.X, p.Z);
+
+                              bool cave =
+                                  top - p.Y >= 6;
+
+                              if (state.Initialized &&
+                                  cave &&
+                                  !state.WasUnderground)
+                              {
+                                  state.Entrance = position;
+                              }
+
+                              state.Initialized = true;
+                              state.WasUnderground = cave;
+
+                              state.Underground =
+                                  state.Mode == 2 ||
+                                  (state.Mode == 0 && cave);
+
+                              AdvancedMapState map =
+                                  GetMapState(player.PlayerData);
+
+                              if (map.CaveView !=
+                                  state.Underground ||
+                                  map.CaveY != p.Y)
+                              {
+                                  map.NextTerrainUpdate = 0;
+                              }
+
+                              map.CaveView = state.Underground;
+                              map.CaveY = p.Y;
+                          }
+
+                          if (state.TrailEnabled &&
+                              !state.Fishing.Active)
+                          {
+                              int count = state.Trail.Count;
+
+                              if (count == 0 ||
+                                  DistanceSquared(
+                                      state.Trail[count - 1],
+                                      position) >= 4f)
+                              {
+                                  state.Trail.Add(position);
+
+                                  if (state.Trail.Count > 256)
+                                      state.Trail.RemoveAt(0);
+                              }
+                          }
+                      }
+
+                      if (now >= state.NextMapSample &&
+                          !state.WasUnderground)
+                      {
+                          state.NextMapSample = now + 150;
+
+                          if (state.SampleRow == 0)
+                          {
+                              state.SampleX =
+                                  Terrain.ToCell(position.X) >> 2;
+
+                              state.SampleZ =
+                                  Terrain.ToCell(position.Z) >> 2;
+                          }
+
+                          for (int row = 0; row < 4; row++)
+                          {
+                              int dz = state.SampleRow - 8;
+
+                              for (int dx = -8; dx <= 8; dx++)
+                              {
+                                  if (dx * dx + dz * dz > 64)
+                                      continue;
+
+                                  int x =
+                                      (state.SampleX + dx) * 4 + 2;
+
+                                  int z =
+                                      (state.SampleZ + dz) * 4 + 2;
+
+                                  if (!ValidMapCell(terrain, x, z))
+                                      continue;
+
+                                  state.Cache.Remember(
+                                      x, z,
+                                      GetTerrainColor(
+                                          terrain, x, z));
+                              }
+
+                              state.SampleRow =
+                                  (state.SampleRow + 1) % 17;
+
+                              if (state.SampleRow == 0)
+                                  break;
+                          }
+                      }
+
+                      if (now >= state.NextSave)
+                      {
+                          state.NextSave = now + 30000;
+                          state.Cache.Save();
+                      }
+                  }
+
+                  private void DrawAdventure(
+                      ComponentPlayer player,
+                      AdvancedMapState map,
+                      FlatBatch2D batch,
+                      FontBatch2D font,
+                      BitmapFont bitmapFont,
+                      Vector2 screen,
+                      Vector2 center,
+                      float radius,
+                      float unit,
+                      long now)
+                  {
+                      if (!adventures.TryGetValue(
+                          player.PlayerData,
+                          out AdventureState state))
+                          return;
+
+                      if (state.TrailEnabled)
+                      {
+                          foreach (Vector3 point in state.Trail)
+                          {
+                              Vector2 offset =
+                                  MapOffset(map, point, radius);
+
+                              float d =
+                                  offset.X * offset.X +
+                                  offset.Y * offset.Y;
+
+                              if (d >= radius * radius)
+                                  continue;
+
+                              batch.QueueDisc(
+                                  center + offset,
+                                  new Vector2(1.3f * unit),
+                                  0f,
+                                  new Color(110, 245, 225),
+                                  6);
+                          }
+                      }
+
+                      if (state.Entrance.HasValue &&
+                          state.Underground)
+                      {
+                          DrawMapPoint(
+                              batch,
+                              map,
+                              center,
+                              state.Entrance.Value,
+                              radius,
+                              4.5f * unit,
+                              new Color(180, 130, 255),
+                              true);
+                      }
+
+                      if (state.OreEnabled)
+                      {
+                          foreach (Vector3 ore in state.Ores)
+                          {
+                              float diff =
+                                  ore.Y -
+                                  player.ComponentBody.Position.Y;
+
+                              Color color = diff > 2f
+                                  ? new Color(100, 235, 255)
+                                  : diff < -2f
+                                      ? new Color(255, 172, 70)
+                                      : new Color(250, 252, 128);
+
+                              DrawMapPoint(
+                                  batch,
+                                  map,
+                                  center,
+                                  ore,
+                                  radius,
+                                  2.1f * unit,
+                                  color,
+                                  false);
+                          }
+                      }
+
+                      if (state.LavaWarning &&
+                          now < state.LavaUntil)
+                      {
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              "! DUNG NHAM GAN DAY !",
+                              new Vector2(
+                                  screen.X * 0.5f,
+                                  75f * unit),
+                              1.2f * unit,
+                              new Color(255, 125, 52));
+                      }
+
+                      if (state.Fishing.Active)
+                      {
+                          DrawFishingFloat(
+                              state,
+                              player,
+                              batch,
+                              font,
+                              bitmapFont,
+                              screen,
+                              unit);
+                      }
+                  }
+
+                  private void CleanupAdventure()
+                  {
+                      foreach (var pair in adventures)
+                      {
+                          pair.Value.Cache.Save();
+                          pair.Value.RemoveButtons();
+                      }
+
+                      adventures.Clear();
+                  }
+              }
+          }
+          EOF
+
+      - name: Create explored terrain storage
+        run: |
+          cat > SurvivalPlus/Exploration/ExploreCache.cs <<'EOF'
+          using System;
+          using System.IO;
+          using System.Collections.Generic;
+          using Engine;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class ExploreCache
+                  {
+                      private const int Limit = 65536;
+
+                      private readonly Dictionary<
+                          (int X, int Z), Color> cells =
+                              new Dictionary<
+                                  (int X, int Z), Color>();
+
+                      private string path;
+                      private bool dirty;
+                      private bool writable;
+                      private int revision;
+
+                      public Color Get(int x, int z)
+                      {
+                          return cells.TryGetValue(
+                              (x >> 2, z >> 2),
+                              out Color color)
+                              ? color
+                              : new Color(25, 34, 46);
+                      }
+
+                      public void Remember(
+                          int x,
+                          int z,
+                          Color color)
+                      {
+                          var key = (x >> 2, z >> 2);
+
+                          if (cells.TryGetValue(
+                              key, out Color old))
+                          {
+                              if (old.Equals(color))
+                                  return;
+                          }
+                          else if (cells.Count >= Limit)
+                          {
+                              return;
+                          }
+
+                          cells[key] = color;
+                          dirty = true;
+                      }
+
+                      public void Load(PlayerData data)
+                      {
+                          try
+                          {
+                              string world =
+                                  data.m_subsystemGameInfo
+                                      ?.DirectoryName;
+
+                              if (string.IsNullOrWhiteSpace(world))
+                                  return;
+
+                              string folder =
+                                  Storage.CombinePaths(
+                                      world,
+                                      "SurvivalPlus");
+
+                              if (!Storage.DirectoryExists(folder))
+                                  Storage.CreateDirectory(folder);
+
+                              path = Storage.CombinePaths(
+                                  folder,
+                                  "Terrain_" + data.PlayerIndex);
+
+                              bool exists = false;
+
+                              for (int i = 0; i < 2; i++)
+                              {
+                                  string file =
+                                      path + "_" + i + ".bin";
+
+                                  if (!Storage.FileExists(file))
+                                      continue;
+
+                                  exists = true;
+
+                                  try
+                                  {
+                                      if (Storage.GetFileSize(file)
+                                          > 1048576)
+                                          continue;
+
+                                      byte[] bytes =
+                                          Storage.ReadAllBytes(file);
+
+                                      using var stream =
+                                          new MemoryStream(bytes);
+
+                                      using var reader =
+                                          new BinaryReader(stream);
+
+                                      if (reader.ReadInt32()
+                                          != 0x53504D34)
+                                          continue;
+
+                                      int rev =
+                                          reader.ReadInt32();
+
+                                      int count =
+                                          reader.ReadInt32();
+
+                                      if (rev <= revision ||
+                                          count < 0 ||
+                                          count > Limit ||
+                                          bytes.Length !=
+                                              12 + count * 11)
+                                          continue;
+
+                                      var loaded =
+                                          new Dictionary<
+                                              (int, int), Color>();
+
+                                      for (int j = 0; j < count; j++)
+                                      {
+                                          int x = reader.ReadInt32();
+                                          int z = reader.ReadInt32();
+
+                                          int r = reader.ReadByte();
+                                          int g = reader.ReadByte();
+                                          int b = reader.ReadByte();
+
+                                          loaded.Add(
+                                              (x, z),
+                                              new Color(r, g, b));
+                                      }
+
+                                      cells.Clear();
+
+                                      foreach (var pair in loaded)
+                                          cells.Add(
+                                              pair.Key, pair.Value);
+
+                                      revision = rev;
+                                  }
+                                  catch (Exception)
+                                  {
+                                      continue;
+                                  }
+                              }
+
+                              writable = !exists || revision > 0;
+                          }
+                          catch (Exception)
+                          {
+                              writable = false;
+                          }
+                      }
+
+                      public void Save()
+                      {
+                          if (!dirty || !writable ||
+                              string.IsNullOrEmpty(path) ||
+                              revision == int.MaxValue)
+                              return;
+
+                          try
+                          {
+                              int next = revision + 1;
+
+                              string file =
+                                  path + "_" + (next % 2) + ".bin";
+
+                              using var stream =
+                                  new MemoryStream();
+
+                              using var writer =
+                                  new BinaryWriter(stream);
+
+                              writer.Write(0x53504D34);
+                              writer.Write(next);
+                              writer.Write(cells.Count);
+
+                              foreach (var pair in cells)
+                              {
+                                  writer.Write(pair.Key.X);
+                                  writer.Write(pair.Key.Z);
+
+                                  writer.Write((byte)pair.Value.R);
+                                  writer.Write((byte)pair.Value.G);
+                                  writer.Write((byte)pair.Value.B);
+                              }
+
+                              writer.Flush();
+
+                              byte[] bytes = stream.ToArray();
+
+                              Storage.WriteAllBytes(
+                                  file,
+                                  bytes);
+
+                              byte[] check =
+                                  Storage.ReadAllBytes(file);
+
+                              if (!bytes.AsSpan()
+                                  .SequenceEqual(check))
+                                  return;
+
+                              revision = next;
+                              dirty = false;
+                          }
+                          catch (Exception)
+                          {
+                              return;
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Create fishing gameplay prototype
+        run: |
+          cat > SurvivalPlus/Fishing/FishingPrototype.cs <<'EOF'
+          using System;
+          using Engine;
+          using Engine.Graphics;
+          using Engine.Media;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class FishingSession
+                  {
+                      public bool Active;
+                      public bool Notified;
+                      public Vector3 FloatPosition;
+                      public double BiteTime;
+                      public double EndTime;
+                  }
+
+                  private readonly System.Random fishingRandom =
+                      new System.Random();
+
+                  private static void AdventureMessage(
+                      ComponentPlayer player,
+                      string text,
+                      bool success)
+                  {
+                      player.ComponentGui?.DisplaySmallMessage(
+                          text,
+                          success
+                              ? new Color(100, 235, 170)
+                              : new Color(255, 165, 80),
+                          false,
+                          false);
+                  }
+
+                  private static bool FindFishingWater(
+                      ComponentPlayer player,
+                      out Vector3 result)
+                  {
+                      result = Vector3.Zero;
+
+                      Camera camera =
+                          player.GameWidget.ActiveCamera;
+
+                      Terrain terrain =
+                          player.m_subsystemTerrain.Terrain;
+
+                      for (float d = 0.4f;
+                           d <= 8f;
+                           d += 0.15f)
+                      {
+                          Vector3 point =
+                              camera.ViewPosition +
+                              camera.ViewDirection * d;
+
+                          Point3 cell =
+                              Terrain.ToCell(point);
+
+                          if (cell.Y < 1 ||
+                              cell.Y > 253 ||
+                              !ValidMapCell(
+                                  terrain, cell.X, cell.Z))
+                              return false;
+
+                          int value = terrain.GetCellValue(
+                              cell.X, cell.Y, cell.Z);
+
+                          int id =
+                              Terrain.ExtractContents(value);
+
+                          if (id == WaterBlock.Index)
+                          {
+                              if (terrain.GetCellContents(
+                                  cell.X,
+                                  cell.Y + 1,
+                                  cell.Z) != 0)
+                                  return false;
+
+                              result = new Vector3(
+                                  cell.X + 0.5f,
+                                  cell.Y + 0.85f,
+                                  cell.Z + 0.5f);
+
+                              return true;
+                          }
+
+                          Block block =
+                              BlocksManager.Blocks[id];
+
+                          if (id != 0 &&
+                              block != null &&
+                              block.IsCollidable_(value))
+                              return false;
+                      }
+
+                      return false;
+                  }
+
+                  private void FishingAction(
+                      ComponentPlayer player,
+                      AdventureState state)
+                  {
+                      FishingSession session =
+                          state.Fishing;
+
+                      double now =
+                          player.m_subsystemGameInfo
+                              .TotalElapsedGameTime;
+
+                      if (session.Active)
+                      {
+                          session.Active = false;
+
+                          if (now < session.BiteTime)
+                          {
+                              AdventureMessage(
+                                  player,
+                                  "Keo qua som!",
+                                  false);
+
+                              return;
+                          }
+
+                          if (now > session.EndTime)
+                          {
+                              AdventureMessage(
+                                  player,
+                                  "Ca da thoat!",
+                                  false);
+
+                              return;
+                          }
+
+                          Point3 water =
+                              Terrain.ToCell(
+                                  session.FloatPosition);
+
+                          Terrain terrain =
+                              player.m_subsystemTerrain.Terrain;
+
+                          if (!ValidMapCell(
+                              terrain, water.X, water.Z) ||
+                              terrain.GetCellContents(
+                                  water.X,
+                                  water.Y,
+                                  water.Z)
+                              != WaterBlock.Index)
+                          {
+                              return;
+                          }
+
+                          IInventory inventory =
+                              player.ComponentMiner.Inventory;
+
+                          if (inventory == null)
+                              return;
+
+                          int fish =
+                              Terrain.MakeBlockValue(
+                                  RawFishBlock.Index);
+
+                          int remaining =
+                              ComponentInventoryBase.AcquireItems(
+                                  inventory,
+                                  fish,
+                                  1);
+
+                          if (remaining > 0)
+                          {
+                              player.m_subsystemPickables
+                                  .AddPickable(
+                                      fish,
+                                      remaining,
+                                      player.ComponentBody.Position,
+                                      Vector3.Zero,
+                                      null,
+                                      player.Entity);
+                          }
+
+                          player.ComponentLevel
+                              ?.AddExperience(1, false);
+
+                          AdventureMessage(
+                              player,
+                              "Cau thanh cong: +1 ca, +1 EXP",
+                              true);
+
+                          return;
+                      }
+
+                      if (!FindFishingWater(
+                          player,
+                          out Vector3 target))
+                      {
+                          AdventureMessage(
+                              player,
+                              "Hay ngam vao mat nuoc",
+                              false);
+
+                          return;
+                      }
+
+                      bool rain =
+                          player.ComponentGui.m_subsystemWeather
+                              ?.PrecipitationIntensity > 0.15f;
+
+                      double wait =
+                          FishingRules.CalculateWait(
+                              FishingTier.Wood,
+                              fishingRandom.NextDouble(),
+                              0f,
+                              rain);
+
+                      session.Active = true;
+                      session.Notified = false;
+                      session.FloatPosition = target;
+                      session.BiteTime = now + wait;
+                      session.EndTime = session.BiteTime + 3.0;
+
+                      AdventureMessage(
+                          player,
+                          "Da tha cau!",
+                          true);
+                  }
+
+                  private void UpdateAdventureButtons(
+                      AdventureState state,
+                      ComponentPlayer player,
+                      ComponentGui gui,
+                      bool visible)
+                  {
+                      if (state.Parent != player.GuiWidget)
+                      {
+                          state.RemoveButtons();
+                          state.Fishing.Active = false;
+
+                          state.Parent = player.GuiWidget;
+
+                          state.FishButton = CreateButton(
+                              "SPFishing",
+                              "CAU",
+                              92f,
+                              48f,
+                              22f,
+                              100f,
+                              WidgetAlignment.Far);
+
+                          state.Parent.AddChildren(
+                              state.FishButton);
+
+                          state.PackButton = CreateButton(
+                              "SPBackpack",
+                              "BALO",
+                              104f,
+                              48f,
+                              18f,
+                              18f,
+                              WidgetAlignment.Near);
+
+                          state.Parent.AddChildren(
+                              state.PackButton);
+
+                          ApplyTransparentStyle(
+                              state.FishButton,
+                              new Color(115, 220, 255),
+                              0.75f);
+
+                          ApplyTransparentStyle(
+                              state.PackButton,
+                              new Color(255, 215, 135),
+                              0.75f);
+                      }
+
+                      bool fishingTool =
+                          Terrain.ExtractContents(
+                              player.ComponentMiner.ActiveBlockValue)
+                          == StickBlock.Index;
+
+                      bool canFish =
+                          fishingTool &&
+                          player.ComponentHealth.Health > 0f &&
+                          player.ComponentMiner.Inventory
+                              is ComponentInventory &&
+                          player.m_subsystemGameInfo
+                              .WorldSettings.GameMode
+                              != GameMode.Creative;
+
+                      state.FishButton.IsVisible =
+                          visible && canFish;
+
+                      state.PackButton.IsVisible =
+                          gui.ModalPanelWidget
+                              is FullInventoryWidget &&
+                          player.ComponentMiner.Inventory
+                              is ComponentInventory;
+
+                      if (state.PackButton.IsVisible &&
+                          state.PackButton.IsClicked)
+                      {
+                          OpenPlayerPack(player, state);
+                          return;
+                      }
+
+                      FishingSession fishing =
+                          state.Fishing;
+
+                      double now =
+                          player.m_subsystemGameInfo
+                              .TotalElapsedGameTime;
+
+                      if (!canFish ||
+                          (fishing.Active &&
+                          DistanceSquared(
+                              player.ComponentBody.Position,
+                              fishing.FloatPosition) > 144f))
+                      {
+                          fishing.Active = false;
+                      }
+
+                      if (fishing.Active)
+                      {
+                          if (now > fishing.EndTime)
+                          {
+                              fishing.Active = false;
+
+                              AdventureMessage(
+                                  player,
+                                  "Ca da thoat!",
+                                  false);
+                          }
+                          else if (now >= fishing.BiteTime &&
+                                   !fishing.Notified)
+                          {
+                              fishing.Notified = true;
+
+                              AdventureMessage(
+                                  player,
+                                  "CA CAN CAU! KE0 NGAY!",
+                                  true);
+                          }
+                      }
+
+                      state.FishButton.Text =
+                          fishing.Active
+                              ? "KEO"
+                              : "CAU";
+
+                      if (state.FishButton.IsVisible &&
+                          state.FishButton.IsClicked)
+                      {
+                          FishingAction(player, state);
+                      }
+                  }
+
+                  private static void DrawFishingFloat(
+                      AdventureState state,
+                      ComponentPlayer player,
+                      FlatBatch2D batch,
+                      FontBatch2D font,
+                      BitmapFont bitmapFont,
+                      Vector2 screen,
+                      float unit)
+                  {
+                      Camera camera =
+                          player.GameWidget.ActiveCamera;
+
+                      Vector3 difference =
+                          state.Fishing.FloatPosition -
+                          camera.ViewPosition;
+
+                      Vector3 direction =
+                          camera.ViewDirection;
+
+                      float dot =
+                          difference.X * direction.X +
+                          difference.Y * direction.Y +
+                          difference.Z * direction.Z;
+
+                      if (dot <= 0f)
+                          return;
+
+                      Vector3 projected =
+                          camera.WorldToScreen(
+                              state.Fishing.FloatPosition,
+                              Matrix.Identity);
+
+                      if (!float.IsFinite(projected.X) ||
+                          !float.IsFinite(projected.Y) ||
+                          projected.X < 0f ||
+                          projected.Y < 0f ||
+                          projected.X > screen.X ||
+                          projected.Y > screen.Y)
+                          return;
+
+                      Vector2 p = new Vector2(
+                          projected.X, projected.Y);
+
+                      bool biting =
+                          player.m_subsystemGameInfo
+                              .TotalElapsedGameTime >=
+                          state.Fishing.BiteTime;
+
+                      if (biting)
+                          p.Y += 8f * unit;
+
+                      batch.QueueLine(
+                          new Vector2(
+                              screen.X * 0.70f,
+                              screen.Y * 0.89f),
+                          p,
+                          0f,
+                          new Color(225, 230, 235));
+
+                      batch.QueueDisc(
+                          p,
+                          new Vector2(5f * unit),
+                          0f,
+                          Color.White,
+                          12);
+
+                      batch.QueueDisc(
+                          p - new Vector2(
+                              0f, 3f * unit),
+                          new Vector2(3.5f * unit),
+                          0f,
+                          new Color(255, 55, 45),
+                          12);
+
+                      if (biting)
+                      {
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              "KEO!",
+                              p - new Vector2(
+                                  0f, 24f * unit),
+                              1.25f * unit,
+                              new Color(255, 220, 80));
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Create experimental backpack
+        run: |
+          cat > SurvivalPlus/Backpack/PlayerPack.cs <<'EOF'
+          using System;
+          using Engine;
+          using Game;
+          using GameEntitySystem;
+          using System.Xml.Linq;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class PlayerPack : IInventory
+                  {
+                      public Project Project { get; private set; }
+
+                      private readonly int[] values =
+                          new int[9];
+
+                      private readonly int[] counts =
+                          new int[9];
+
+                      private string path;
+                      private int revision;
+                      private bool writable;
+
+                      public int SlotsCount => 9;
+
+                      public int VisibleSlotsCount
+                      {
+                          get => 9;
+                          set { }
+                      }
+
+                      public int ActiveSlotIndex
+                      {
+                          get => 0;
+                          set { }
+                      }
+
+                      public bool Ready => writable;
+
+                      public void Load(PlayerData data)
+                      {
+                          Project = data.m_project;
+
+                          try
+                          {
+                              string world =
+                                  data.m_subsystemGameInfo
+                                      ?.DirectoryName;
+
+                              if (string.IsNullOrWhiteSpace(world))
+                                  return;
+
+                              string folder =
+                                  Storage.CombinePaths(
+                                      world,
+                                      "SurvivalPlus");
+
+                              if (!Storage.DirectoryExists(folder))
+                                  Storage.CreateDirectory(folder);
+
+                              path = Storage.CombinePaths(
+                                  folder,
+                                  "StarterPack_" +
+                                  data.PlayerIndex);
+
+                              bool exists = false;
+
+                              for (int i = 0; i < 2; i++)
+                              {
+                                  string file =
+                                      path + "_" + i + ".xml";
+
+                                  if (!Storage.FileExists(file))
+                                      continue;
+
+                                  exists = true;
+
+                                  try
+                                  {
+                                      if (Storage.GetFileSize(file)
+                                          > 32768)
+                                          continue;
+
+                                      XElement root =
+                                          XElement.Parse(
+                                              Storage.ReadAllText(
+                                                  file));
+
+                                      if (root.Name != "Pack")
+                                          continue;
+
+                                      int rev =
+                                          (int)root.Attribute("R");
+
+                                      if (rev <= revision)
+                                          continue;
+
+                                      int[] v = new int[9];
+                                      int[] c = new int[9];
+
+                                      foreach (XElement slot
+                                          in root.Elements("Slot"))
+                                      {
+                                          int index =
+                                              (int)slot.Attribute("I");
+
+                                          int value =
+                                              (int)slot.Attribute("V");
+
+                                          int count =
+                                              (int)slot.Attribute("C");
+
+                                          if (index < 0 ||
+                                              index >= 9 ||
+                                              c[index] != 0 ||
+                                              count <= 0 ||
+                                              count > 999 ||
+                                              Terrain.ExtractContents(
+                                                  value) == 0)
+                                          {
+                                              throw new FormatException();
+                                          }
+
+                                          v[index] = value;
+                                          c[index] = count;
+                                      }
+
+                                      Array.Copy(v, values, 9);
+                                      Array.Copy(c, counts, 9);
+                                      revision = rev;
+                                  }
+                                  catch (Exception)
+                                  {
+                                      continue;
+                                  }
+                              }
+
+                              writable = !exists || revision > 0;
+                          }
+                          catch (Exception)
+                          {
+                              writable = false;
+                          }
+                      }
+
+                      private bool Save()
+                      {
+                          if (!writable ||
+                              revision == int.MaxValue)
+                              return false;
+
+                          try
+                          {
+                              int next = revision + 1;
+
+                              XElement root =
+                                  new XElement(
+                                      "Pack",
+                                      new XAttribute("R", next));
+
+                              for (int i = 0; i < 9; i++)
+                              {
+                                  if (counts[i] <= 0)
+                                      continue;
+
+                                  root.Add(
+                                      new XElement(
+                                          "Slot",
+                                          new XAttribute("I", i),
+                                          new XAttribute(
+                                              "V", values[i]),
+                                          new XAttribute(
+                                              "C", counts[i])));
+                              }
+
+                              string file =
+                                  path + "_" + (next % 2) + ".xml";
+
+                              string text =
+                                  root.ToString(
+                                      SaveOptions.DisableFormatting);
+
+                              Storage.WriteAllText(file, text);
+
+                              if (Storage.ReadAllText(file) != text)
+                                  return false;
+
+                              revision = next;
+                              return true;
+                          }
+                          catch (Exception)
+                          {
+                              return false;
+                          }
+                      }
+
+                      private static bool Valid(int i)
+                      {
+                          return i >= 0 && i < 9;
+                      }
+
+                      public int GetSlotValue(int i)
+                      {
+                          return Valid(i) && counts[i] > 0
+                              ? values[i]
+                              : 0;
+                      }
+
+                      public int GetSlotCount(int i)
+                      {
+                          return Valid(i) ? counts[i] : 0;
+                      }
+
+                      public int GetSlotCapacity(
+                          int i,
+                          int value)
+                      {
+                          if (!Valid(i) || !writable)
+                              return 0;
+
+                          int id = Terrain.ExtractContents(value);
+
+                          if (id == 0 ||
+                              id >= BlocksManager.Blocks.Length)
+                              return 0;
+
+                          Block block =
+                              BlocksManager.Blocks[id];
+
+                          if (block == null ||
+                              block.BlockIndex != id ||
+                              block.IsNonDuplicable_(value))
+                              return 0;
+
+                          if (block.GetType().Name.Contains(
+                              "Backpack",
+                              StringComparison.OrdinalIgnoreCase))
+                              return 0;
+
+                          return Math.Clamp(
+                              block.GetMaxStacking(value),
+                              0,
+                              999);
+                      }
+
+                      public int GetSlotProcessCapacity(
+                          int i,
+                          int value)
+                      {
+                          return 0;
+                      }
+
+                      public void AddSlotItems(
+                          int i,
+                          int value,
+                          int count)
+                      {
+                          if (!Valid(i) ||
+                              count <= 0 ||
+                              (counts[i] > 0 &&
+                               values[i] != value) ||
+                              count >
+                                  GetSlotCapacity(i, value)
+                                  - counts[i])
+                          {
+                              throw new InvalidOperationException(
+                                  "Invalid pack transfer");
+                          }
+
+                          int oldValue = values[i];
+                          int oldCount = counts[i];
+
+                          values[i] = value;
+                          counts[i] += count;
+
+                          if (!Save())
+                          {
+                              values[i] = oldValue;
+                              counts[i] = oldCount;
+                              writable = false;
+
+                              throw new InvalidOperationException(
+                                  "Pack save failed");
+                          }
+                      }
+
+                      public int RemoveSlotItems(
+                          int i,
+                          int count)
+                      {
+                          if (!Valid(i) ||
+                              !writable ||
+                              count <= 0 ||
+                              counts[i] <= 0)
+                              return 0;
+
+                          int oldValue = values[i];
+                          int oldCount = counts[i];
+
+                          int removed =
+                              Math.Min(count, counts[i]);
+
+                          counts[i] -= removed;
+
+                          if (counts[i] == 0)
+                              values[i] = 0;
+
+                          if (!Save())
+                          {
+                              values[i] = oldValue;
+                              counts[i] = oldCount;
+                              writable = false;
+                              return 0;
+                          }
+
+                          return removed;
+                      }
+
+                      public void ProcessSlotItems(
+                          int slotIndex,
+                          int value,
+                          int count,
+                          int processCount,
+                          out int processedValue,
+                          out int processedCount)
+                      {
+                          processedValue = value;
+                          processedCount = count;
+                      }
+
+                      public void DropAllItems(
+                          Vector3 position)
+                      {
+                      }
+                  }
+
+                  private sealed class PackPanel : CanvasWidget
+                  {
+                      private readonly ComponentPlayer player;
+                      private readonly BitmapButtonWidget close;
+
+                      public PackPanel(
+                          ComponentPlayer player,
+                          PlayerPack pack)
+                      {
+                          this.player = player;
+
+                          IInventory inventory =
+                              player.ComponentMiner.Inventory;
+
+                          Vector2 screen =
+                              player.GuiWidget.ActualSize;
+
+                          int columns = 9;
+
+                          int rows = (int)Math.Ceiling(
+                              inventory.SlotsCount / 9.0);
+
+                          float slot = Math.Min(
+                              60f,
+                              Math.Min(
+                                  screen.X / 11f,
+                                  screen.Y / (rows + 4.5f)));
+
+                          float width = slot * columns + 24f;
+
+                          float height = slot * (rows + 2) + 85f;
+
+                          Size = new Vector2(width, height);
+
+                          IsHitTestVisible = true;
+
+                          LabelWidget title =
+                              new LabelWidget
+                              {
+                                  Text = "BALO - 9 O"
+                              };
+
+                          AddChildren(title);
+
+                          SetWidgetPosition(
+                              title,
+                              new Vector2(14f, 10f));
+
+                          close = CreateButton(
+                              "SPClosePack",
+                              "X",
+                              55f,
+                              40f,
+                              0f,
+                              0f,
+                              WidgetAlignment.Near);
+
+                          close.HorizontalAlignment =
+                              WidgetAlignment.Near;
+
+                          AddChildren(close);
+
+                          SetWidgetPosition(
+                              close,
+                              new Vector2(
+                                  width - 62f,
+                                  3f));
+
+                          for (int i = 0; i < 9; i++)
+                          {
+                              AddSlot(
+                                  pack,
+                                  i,
+                                  12f + i * slot,
+                                  49f,
+                                  slot);
+                          }
+
+                          for (int i = 0;
+                               i < inventory.SlotsCount;
+                               i++)
+                          {
+                              if (i >= inventory.VisibleSlotsCount &&
+                                  i < 10)
+                                  continue;
+
+                              int x = i % columns;
+                              int y = i / columns;
+
+                              AddSlot(
+                                  inventory,
+                                  i,
+                                  12f + x * slot,
+                                  65f + slot * (y + 1),
+                                  slot);
+                          }
+                      }
+
+                      private void AddSlot(
+                          IInventory inventory,
+                          int index,
+                          float x,
+                          float y,
+                          float size)
+                      {
+                          InventorySlotWidget slot =
+                              new InventorySlotWidget();
+
+                          slot.Size = new Vector2(
+                              size - 2f,
+                              size - 2f);
+
+                          slot.AssignInventorySlot(
+                              inventory,
+                              index);
+
+                          slot.GameWidget =
+                              player.GameWidget;
+
+                          slot.DragHostWidget =
+                              player.DragHostWidget;
+
+                          AddChildren(slot);
+
+                          SetWidgetPosition(
+                              slot,
+                              new Vector2(x, y));
+                      }
+
+                      public override void Update()
+                      {
+                          base.Update();
+
+                          if (close.IsClicked &&
+                              player.ComponentGui.ModalPanelWidget
+                                  == this)
+                          {
+                              player.ComponentGui.ModalPanelWidget =
+                                  null;
+                          }
+                      }
+                  }
+
+                  private static void OpenPlayerPack(
+                      ComponentPlayer player,
+                      AdventureState state)
+                  {
+                      if (!state.Pack.Ready)
+                      {
+                          AdventureMessage(
+                              player,
+                              "Khong the doc du lieu balo",
+                              false);
+
+                          return;
+                      }
+
+                      player.ComponentGui.ModalPanelWidget =
+                          new PackPanel(
+                              player,
+                              state.Pack);
+                  }
+              }
+          }
+          EOF
+
+      - name: Validate integration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          files = [
+              f for f in Path("SurvivalPlus").rglob("*.cs")
+              if "obj" not in f.parts and "bin" not in f.parts
+          ]
+
+          text = "\n".join(
+              f.read_text(encoding="utf-8")
+              for f in files
+          )
+
+          checks = {
+              "Vein Miner 30":"MaxVeinBlocks = 30",
+              "Stack 999":"MaxStackSize = 999",
+              "Death history 3":"DeathHistory.Count > 3",
+              "Mob HP":"DrawMobHealthBars(",
+              "Full Map":"OpenWorldMap(",
+              "Waypoint":"class WaypointStorage",
+              "HUD control":"UpdateExplorationHUD(",
+              "Touch pan":"HandleMapPan(",
+              "Explored terrain":"class ExploreCache",
+              "Cave Map":"CaveColor(",
+              "Ore Radar":"ScanOre(",
+              "Lava Warning":"ScanLava(",
+              "Fishing":"FishingAction(",
+              "Fishing float":"DrawFishingFloat(",
+              "Backpack":"class PlayerPack",
+              "Backpack interface":"class PackPanel",
+              "Keep inventory":"DeadBeforeDrops(",
+              "Keep XP":"ReduceLevelUponDeath"
+          }
+
+          for name, token in checks.items():
+              if token not in text:
+                  raise RuntimeError("Missing source: " + name)
+              print("Source present:", name)
+
+          print("C# files:", len(files))
+          PY
+
+      - name: Compile integrated SurvivalPlus
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package integrated mod
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha4-Integrated.scmod \
+            SurvivalPlus.dll modinfo.json
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha4-Integrated.scmod
+
+      - name: Download integrated mod
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Integrated
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Prepare complete source
+        if: always()
+        run: |
+          rm -rf SurvivalPlus/bin SurvivalPlus/obj
+
+      - name: Download integrated source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Integrated-Source
+          path: |
+            SurvivalPlus/**/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Summary
+        run: |
+          echo "## SurvivalPlus Alpha 4 Integrated Preview" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Build 2 source imported" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Expanded exploration systems" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Cave view and ore scan" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Terrain history cache" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Fishing prototype" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 9-slot backpack prototype" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Runtime testing required" >> "$GITHUB_STEP_SUMMARY"
