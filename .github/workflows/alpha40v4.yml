@@ -1,0 +1,1153 @@
+name: SurvivalPlus Alpha 4 Integrated V4
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha40v4.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Download successful V3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha40v3.yml/runs?branch=main&status=success&per_page=30" \
+            --jq '.workflow_runs[0].id // empty')
+
+          test -n "$ID"
+
+          gh run download "$ID" \
+            --repo "$REPO" \
+            --name SurvivalPlus-Alpha4-V3-Source \
+            --dir previous
+
+      - name: Prepare V4
+        run: |
+          mkdir -p SurvivalPlus package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import shutil
+          import re
+
+          root = Path("previous")
+          projects = list(root.rglob("SurvivalPlus.csproj"))
+
+          if len(projects) != 1:
+              raise RuntimeError("V3 project missing")
+
+          src = projects[0].parent
+          dest = Path("SurvivalPlus")
+
+          for file in src.rglob("*"):
+              if not file.is_file():
+                  continue
+
+              rel = file.relative_to(src)
+
+              if any(x in ("obj", "bin") for x in rel.parts):
+                  continue
+
+              if file.suffix not in (".cs", ".csproj"):
+                  continue
+
+              target = dest / rel
+              target.parent.mkdir(parents=True, exist_ok=True)
+
+              shutil.copyfile(file, target)
+              print("Imported:", rel)
+
+          infos = list(root.rglob("modinfo.json"))
+
+          if len(infos) != 1:
+              raise RuntimeError("modinfo.json missing")
+
+          info = json.loads(infos[0].read_text())
+
+          info["Version"] = "0.4.0.6"
+          info["Description"] = (
+              "Alpha 4 V4 - Tiered Backpack, "
+              "Automatic Fishing Chests, "
+              "Rotten Meat Bait, Colored Ore Radar, "
+              "Vein Miner 30 and Stack 999"
+          )
+
+          Path("package/modinfo.json").write_text(
+              json.dumps(info, indent=2)
+          )
+
+          project = dest / "SurvivalPlus.csproj"
+
+          code, n = re.subn(
+              r"<Version>[^<]+</Version>",
+              "<Version>0.4.0-preview.6</Version>",
+              project.read_text(),
+              count=1
+          )
+
+          if n != 1:
+              raise RuntimeError("Project version missing")
+
+          project.write_text(code)
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Upgrade backpack storage
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("SurvivalPlus/Backpack/PlayerPack.cs")
+          code = path.read_text()
+
+          def once(old, new):
+              global code
+
+              if code.count(old) != 1:
+                  raise RuntimeError(
+                      "Backpack source mismatch: " + old
+                  )
+
+              code = code.replace(old, new, 1)
+
+          code = code.replace(
+              "new int[9]",
+              "new int[54]"
+          )
+
+          code = code.replace(
+              "Array.Copy(v, values, 9);",
+              "Array.Copy(v, values, 54);"
+          )
+
+          code = code.replace(
+              "Array.Copy(c, counts, 9);",
+              "Array.Copy(c, counts, 54);"
+          )
+
+          once(
+              "public int SlotsCount => 9;",
+              """public int Capacity = 9;
+
+                  public int SlotsCount => 54;
+
+                  public int UsedRows
+                  {
+                      get
+                      {
+                          int highest = Capacity;
+
+                          for (int i = 0; i < 54; i++)
+                          {
+                              if (counts[i] > 0)
+                                  highest = Math.Max(highest, i + 1);
+                          }
+
+                          return (highest + 8) / 9;
+                      }
+                  }
+
+                  public void UpdateCapacity(
+                      ComponentPlayer player)
+                  {
+                      Capacity = 9;
+
+                      IInventory inventory =
+                          player?.ComponentMiner?.Inventory;
+
+                      if (inventory == null)
+                          return;
+
+                      for (int i = 0;
+                           i < inventory.SlotsCount;
+                           i++)
+                      {
+                          if (inventory.GetSlotCount(i) <= 0)
+                              continue;
+
+                          int value =
+                              inventory.GetSlotValue(i);
+
+                          int id =
+                              Terrain.ExtractContents(value);
+
+                          if (id <= 0 ||
+                              id >= BlocksManager.Blocks.Length)
+                              continue;
+
+                          if (BlocksManager.Blocks[id]
+                              is SPBackpackItem bag)
+                          {
+                              int capacity =
+                                  BackpackRules.GetCapacity(
+                                      (BackpackTier)bag.Tier);
+
+                              Capacity =
+                                  Math.Max(Capacity, capacity);
+                          }
+                      }
+                  }"""
+          )
+
+          once(
+              "get => 9;",
+              "get => Capacity;"
+          )
+
+          once(
+              "index >= 9 ||",
+              "index >= 54 ||"
+          )
+
+          once(
+              "return i >= 0 && i < 9;",
+              "return i >= 0 && i < 54;"
+          )
+
+          once(
+              "if (!Valid(i) || !writable)",
+              "if (!Valid(i) || !writable || i >= Capacity)"
+          )
+
+          once(
+              "if (block.GetType().Name.Contains(",
+              "if (block is SPBackpackItem) return 0;\n"
+              "                    if (block.GetType().Name.Contains("
+          )
+
+          start = code.index(
+              "private bool Save()"
+          )
+
+          end = code.index(
+              "private static bool Valid(",
+              start
+          )
+
+          save = code[start:end]
+
+          save, n = re.subn(
+              r"for \(int i = 0; i < 9; i\+\+\)",
+              "for (int i = 0; i < 54; i++)",
+              save,
+              count=1
+          )
+
+          if n != 1:
+              raise RuntimeError("Save loop not found")
+
+          code = code[:start] + save + code[end:]
+
+          start = code.index(
+              "private sealed class PackPanel"
+          )
+
+          code = code[:start]
+
+          path.write_text(code)
+
+          print("Storage expanded to 54 physical slots")
+          print("Original StarterPack save path preserved")
+          PY
+
+      - name: Create paged backpack interface
+        run: |
+          cat >> SurvivalPlus/Backpack/PlayerPack.cs <<'EOF'
+          private sealed class PackPanel : CanvasWidget
+          {
+              private readonly ComponentPlayer player;
+              private readonly PlayerPack pack;
+
+              private readonly BitmapButtonWidget close;
+              private readonly BitmapButtonWidget previous;
+              private readonly BitmapButtonWidget next;
+
+              private readonly LabelWidget title;
+
+              private readonly InventorySlotWidget[] packSlots =
+                  new InventorySlotWidget[9];
+
+              private int page;
+              private int lastCapacity = -1;
+              private int lastRows = -1;
+
+              public PackPanel(
+                  ComponentPlayer player,
+                  PlayerPack pack)
+              {
+                  this.player = player;
+                  this.pack = pack;
+
+                  pack.UpdateCapacity(player);
+
+                  IInventory inventory =
+                      player.ComponentMiner.Inventory;
+
+                  Vector2 screen =
+                      player.GuiWidget.ActualSize;
+
+                  int rows = (int)Math.Ceiling(
+                      inventory.SlotsCount / 9.0);
+
+                  float slot = Math.Min(
+                      60f,
+                      Math.Min(
+                          screen.X / 11f,
+                          (screen.Y - 100f) /
+                              (rows + 2f)));
+
+                  slot = Math.Max(20f, slot);
+
+                  float width = slot * 9f + 24f;
+                  float height =
+                      slot * (rows + 1f) + 95f;
+
+                  Size = new Vector2(width, height);
+
+                  IsHitTestVisible = true;
+
+                  title = new LabelWidget();
+
+                  AddChildren(title);
+
+                  SetWidgetPosition(
+                      title,
+                      new Vector2(12f, 9f));
+
+                  previous = AddPackButton(
+                      "SPPreviousPage",
+                      "<",
+                      width - 176f);
+
+                  next = AddPackButton(
+                      "SPNextPage",
+                      ">",
+                      width - 119f);
+
+                  close = AddPackButton(
+                      "SPClosePack",
+                      "X",
+                      width - 62f);
+
+                  for (int i = 0; i < 9; i++)
+                  {
+                      packSlots[i] = AddSlot(
+                          pack,
+                          i,
+                          12f + i * slot,
+                          52f,
+                          slot);
+                  }
+
+                  for (int i = 0;
+                       i < inventory.SlotsCount;
+                       i++)
+                  {
+                      if (i >= inventory.VisibleSlotsCount &&
+                          i < 10)
+                          continue;
+
+                      int x = i % 9;
+                      int y = i / 9;
+
+                      AddSlot(
+                          inventory,
+                          i,
+                          12f + x * slot,
+                          70f + slot * (y + 1),
+                          slot);
+                  }
+
+                  RefreshPage();
+              }
+
+              private BitmapButtonWidget AddPackButton(
+                  string name,
+                  string text,
+                  float x)
+              {
+                  BitmapButtonWidget button =
+                      CreateButton(
+                          name,
+                          text,
+                          52f,
+                          42f,
+                          0f,
+                          0f,
+                          WidgetAlignment.Near);
+
+                  button.HorizontalAlignment =
+                      WidgetAlignment.Near;
+
+                  AddChildren(button);
+
+                  SetWidgetPosition(
+                      button,
+                      new Vector2(x, 3f));
+
+                  ApplyTransparentStyle(
+                      button,
+                      Color.White,
+                      0.8f);
+
+                  return button;
+              }
+
+              private InventorySlotWidget AddSlot(
+                  IInventory inventory,
+                  int index,
+                  float x,
+                  float y,
+                  float size)
+              {
+                  InventorySlotWidget slot =
+                      new InventorySlotWidget();
+
+                  slot.Size =
+                      new Vector2(size - 2f);
+
+                  slot.AssignInventorySlot(
+                      inventory,
+                      index);
+
+                  slot.m_gameWidget =
+                      player.GameWidget;
+
+                  slot.m_dragHostWidget =
+                      player.DragHostWidget;
+
+                  AddChildren(slot);
+
+                  SetWidgetPosition(
+                      slot,
+                      new Vector2(x, y));
+
+                  return slot;
+              }
+
+              private void RefreshPage()
+              {
+                  int rows = pack.UsedRows;
+
+                  page = Math.Clamp(page, 0, rows - 1);
+
+                  lastRows = rows;
+                  lastCapacity = pack.Capacity;
+
+                  for (int i = 0; i < 9; i++)
+                  {
+                      packSlots[i].AssignInventorySlot(
+                          pack,
+                          page * 9 + i);
+                  }
+
+                  previous.IsEnabled = page > 0;
+                  next.IsEnabled = page < rows - 1;
+
+                  title.Text =
+                      "BALO " + pack.Capacity +
+                      " | " + (page + 1) +
+                      "/" + rows +
+                      (page * 9 >= pack.Capacity
+                          ? " LOCK"
+                          : "");
+              }
+
+              public override void Update()
+              {
+                  base.Update();
+
+                  pack.UpdateCapacity(player);
+
+                  if (lastCapacity != pack.Capacity ||
+                      lastRows != pack.UsedRows)
+                  {
+                      RefreshPage();
+                  }
+
+                  if (previous.IsClicked && page > 0)
+                  {
+                      page--;
+                      RefreshPage();
+                  }
+
+                  if (next.IsClicked &&
+                      page < pack.UsedRows - 1)
+                  {
+                      page++;
+                      RefreshPage();
+                  }
+
+                  if (close.IsClicked &&
+                      player.ComponentGui.ModalPanelWidget
+                          == this)
+                  {
+                      player.ComponentGui.ModalPanelWidget =
+                          null;
+                  }
+              }
+          }
+
+          private static void OpenPlayerPack(
+              ComponentPlayer player,
+              AdventureState state)
+          {
+              if (!state.Pack.Ready)
+              {
+                  AdventureMessage(
+                      player,
+                      "Khong the doc du lieu balo",
+                      false);
+
+                  return;
+              }
+
+              state.Pack.UpdateCapacity(player);
+
+              player.ComponentGui.ModalPanelWidget =
+                  new PackPanel(
+                      player,
+                      state.Pack);
+          }
+          }
+          }
+          EOF
+
+      - name: Create automatic fishing traps
+        run: |
+          cat > SurvivalPlus/Fishing/AutoFishTraps.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Game;
+          using GameEntitySystem;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class TrapTimer
+                  {
+                      public double Progress;
+                      public int RodValue;
+                      public int BaitValue;
+                  }
+
+                  private readonly Dictionary<
+                      ComponentChest, TrapTimer>
+                      trapTimers =
+                          new Dictionary<
+                              ComponentChest, TrapTimer>();
+
+                  private readonly HashSet<ComponentChest>
+                      activeTraps =
+                          new HashSet<ComponentChest>();
+
+                  private readonly List<ComponentChest>
+                      expiredTraps =
+                          new List<ComponentChest>();
+
+                  private Project trapProject;
+                  private SubsystemBlockEntities trapEntities;
+                  private SubsystemTerrain trapTerrain;
+                  private SubsystemGameInfo trapGame;
+
+                  private double lastTrapTime;
+
+                  private static readonly int[] TrapLimits =
+                      { 5, 10, 20, 30 };
+
+                  private static readonly double[] TrapSeconds =
+                      { 300d, 180d, 120d, 90d };
+
+                  private void RegisterTrapHooks()
+                  {
+                      ModsManager.RegisterHook(
+                          "SubsystemUpdate",
+                          this);
+                  }
+
+                  private void InitializeTraps(Project project)
+                  {
+                      CleanupTraps();
+
+                      if (project == null)
+                          return;
+
+                      trapProject = project;
+
+                      trapEntities =
+                          project.FindSubsystem<
+                              SubsystemBlockEntities>(false);
+
+                      trapTerrain =
+                          project.FindSubsystem<
+                              SubsystemTerrain>(false);
+
+                      trapGame =
+                          project.FindSubsystem<
+                              SubsystemGameInfo>(false);
+
+                      if (trapGame != null)
+                      {
+                          lastTrapTime =
+                              trapGame.TotalElapsedGameTime;
+                      }
+                  }
+
+                  private static bool TrapNearWater(
+                      Terrain terrain,
+                      Point3 p)
+                  {
+                      for (int dx = -1; dx <= 1; dx++)
+                      {
+                          for (int dz = -1; dz <= 1; dz++)
+                          {
+                              if (Math.Abs(dx) +
+                                  Math.Abs(dz) != 1)
+                                  continue;
+
+                              int x = p.X + dx;
+                              int z = p.Z + dz;
+
+                              if (!ValidMapCell(
+                                  terrain, x, z))
+                                  continue;
+
+                              for (int dy = -1; dy <= 0; dy++)
+                              {
+                                  int y = p.Y + dy;
+
+                                  if (y < 1 || y >= 255)
+                                      continue;
+
+                                  if (terrain.GetCellContents(
+                                      x, y, z)
+                                      == WaterBlock.Index)
+                                  {
+                                      return true;
+                                  }
+                              }
+                          }
+                      }
+
+                      return false;
+                  }
+
+                  public override void SubsystemUpdate(
+                      float dt)
+                  {
+                      if (trapProject == null ||
+                          trapGame == null ||
+                          trapEntities == null ||
+                          trapTerrain?.Terrain == null)
+                          return;
+
+                      double now =
+                          trapGame.TotalElapsedGameTime;
+
+                      if (now < lastTrapTime)
+                      {
+                          lastTrapTime = now;
+                          return;
+                      }
+
+                      double elapsed = now - lastTrapTime;
+
+                      if (elapsed < 1d)
+                          return;
+
+                      lastTrapTime = now;
+
+                      elapsed = Math.Min(elapsed, 5d);
+
+                      activeTraps.Clear();
+
+                      Terrain terrain =
+                          trapTerrain.Terrain;
+
+                      foreach (var pair
+                          in trapEntities.m_blockEntities)
+                      {
+                          ComponentBlockEntity entity =
+                              pair.Value;
+
+                          if (entity == null)
+                              continue;
+
+                          ComponentChest chest =
+                              entity.Entity.FindComponent<
+                                  ComponentChest>(false);
+
+                          if (chest == null ||
+                              chest.SlotsCount < 3)
+                              continue;
+
+                          Point3 p = pair.Key;
+
+                          if (!ValidMapCell(
+                              terrain, p.X, p.Z))
+                              continue;
+
+                          if (terrain.GetCellContents(
+                              p.X, p.Y, p.Z)
+                              != ChestBlock.Index)
+                              continue;
+
+                          int rodValue =
+                              chest.GetSlotValue(0);
+
+                          int rodId =
+                              Terrain.ExtractContents(rodValue);
+
+                          if (rodId <= 0 ||
+                              chest.GetSlotCount(0) != 1)
+                              continue;
+
+                          if (!(BlocksManager.Blocks[rodId]
+                              is SPFishingRod rod))
+                              continue;
+
+                          int tier = rod.Tier;
+
+                          if (tier < 0 || tier > 3)
+                              continue;
+
+                          int baitValue =
+                              chest.GetSlotValue(1);
+
+                          BaitType bait =
+                              IdentifyBait(baitValue);
+
+                          if (bait == BaitType.None ||
+                              chest.GetSlotCount(1) <= 0)
+                              continue;
+
+                          int fish =
+                              Terrain.MakeBlockValue(
+                                  RawFishBlock.Index);
+
+                          int current =
+                              chest.GetSlotCount(2);
+
+                          if (current > 0 &&
+                              chest.GetSlotValue(2) != fish)
+                              continue;
+
+                          if (current >= TrapLimits[tier] ||
+                              current >=
+                              chest.GetSlotCapacity(2, fish))
+                              continue;
+
+                          if (!TrapNearWater(terrain, p))
+                              continue;
+
+                          activeTraps.Add(chest);
+
+                          if (!trapTimers.TryGetValue(
+                              chest,
+                              out TrapTimer timer))
+                          {
+                              timer = new TrapTimer();
+
+                              trapTimers.Add(chest, timer);
+                          }
+
+                          if (timer.RodValue != rodValue ||
+                              timer.BaitValue != baitValue)
+                          {
+                              timer.Progress = 0d;
+                              timer.RodValue = rodValue;
+                              timer.BaitValue = baitValue;
+                          }
+
+                          timer.Progress += elapsed;
+
+                          double duration =
+                              TrapSeconds[tier] /
+                              (1d + GetBaitBonus(bait));
+
+                          if (timer.Progress < duration)
+                              continue;
+
+                          int damagedRod =
+                              BlocksManager.DamageItem(
+                                  rodValue,
+                                  1,
+                                  entity.Entity);
+
+                          if (damagedRod != 0 &&
+                              chest.GetSlotCapacity(
+                                  0, damagedRod) < 1)
+                              continue;
+
+                          if (chest.GetSlotValue(0)
+                              != rodValue ||
+                              chest.GetSlotValue(1)
+                              != baitValue)
+                              continue;
+
+                          if (chest.RemoveSlotItems(1, 1)
+                              != 1)
+                              continue;
+
+                          if (chest.RemoveSlotItems(0, 1)
+                              != 1)
+                          {
+                              chest.AddSlotItems(
+                                  1, baitValue, 1);
+
+                              continue;
+                          }
+
+                          if (damagedRod != 0)
+                          {
+                              chest.AddSlotItems(
+                                  0, damagedRod, 1);
+                          }
+
+                          chest.AddSlotItems(
+                              2, fish, 1);
+
+                          timer.RodValue = damagedRod;
+
+                          timer.Progress =
+                              Math.Max(
+                                  0d,
+                                  timer.Progress - duration);
+                      }
+
+                      expiredTraps.Clear();
+
+                      foreach (var pair in trapTimers)
+                      {
+                          if (!activeTraps.Contains(pair.Key))
+                              expiredTraps.Add(pair.Key);
+                      }
+
+                      foreach (ComponentChest chest
+                          in expiredTraps)
+                      {
+                          trapTimers.Remove(chest);
+                      }
+                  }
+
+                  private void CleanupTraps()
+                  {
+                      trapTimers.Clear();
+                      activeTraps.Clear();
+                      expiredTraps.Clear();
+
+                      trapProject = null;
+                      trapEntities = null;
+                      trapTerrain = null;
+                      trapGame = null;
+
+                      lastTrapTime = 0d;
+                  }
+              }
+          }
+          EOF
+
+      - name: Create colored ore radar
+        run: |
+          cat > SurvivalPlus/Exploration/OreColors.cs <<'EOF'
+          using System;
+          using Engine;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private static Color? OreMarkerColor(
+                      Terrain terrain,
+                      Vector3 point)
+                  {
+                      Point3 p = Terrain.ToCell(point);
+
+                      if (!ValidMapCell(terrain, p.X, p.Z) ||
+                          p.Y < 0 || p.Y >= 256)
+                          return null;
+
+                      int id = terrain.GetCellContents(
+                          p.X, p.Y, p.Z);
+
+                      if (id <= 0)
+                          return null;
+
+                      Block block = BlocksManager.Blocks[id];
+
+                      if (block == null)
+                          return null;
+
+                      string name = block.GetType().Name;
+
+                      if (!name.EndsWith(
+                          "OreBlock",
+                          StringComparison.Ordinal))
+                          return null;
+
+                      return name switch
+                      {
+                          "DiamondOreBlock" =>
+                              new Color(39, 255, 240),
+
+                          "IronOreBlock" =>
+                              new Color(230, 230, 230),
+
+                          "CopperOreBlock" =>
+                              new Color(235, 127, 55),
+
+                          "CoalOreBlock" =>
+                              new Color(95, 100, 116),
+
+                          "SulphurOreBlock" =>
+                              new Color(255, 226, 45),
+
+                          "GermaniumOreBlock" =>
+                              new Color(188, 95, 255),
+
+                          "SaltpeterOreBlock" =>
+                              new Color(255, 143, 193),
+
+                          _ =>
+                              new Color(125, 255, 130)
+                      };
+                  }
+              }
+          }
+          EOF
+
+      - name: Integrate V4 gameplay
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("SurvivalPlus")
+
+          def change(file, before, after):
+              path = root / file
+              text = path.read_text()
+
+              if text.count(before) != 1:
+                  raise RuntimeError(
+                      "Source mismatch: " + file +
+                      " / " + before
+                  )
+
+              path.write_text(
+                  text.replace(before, after, 1)
+              )
+
+          change(
+              "SurvivalPlusLoader.cs",
+              "RegisterAdventureRecipes();",
+              "RegisterAdventureRecipes();\n"
+              "            RegisterTrapHooks();"
+          )
+
+          change(
+              "SurvivalPlusLoader.cs",
+              "savedPlayers.Clear();",
+              "CleanupTraps();\n"
+              "            savedPlayers.Clear();"
+          )
+
+          change(
+              "AlphaFeatures.cs",
+              "ApplyStackLimit();\n"
+              "            veinMining = false;",
+              "ApplyStackLimit();\n"
+              "            InitializeTraps(project);\n"
+              "            veinMining = false;"
+          )
+
+          change(
+              "AlphaFeatures.cs",
+              "originalStackSizes.Clear();",
+              "CleanupTraps();\n"
+              "            originalStackSizes.Clear();"
+          )
+
+          path = root / "Exploration/Adventure.cs"
+
+          code = path.read_text()
+
+          code, count = re.subn(
+              r"Color color = diff > 2f.*?"
+              r"new Color\(250,\s*252,\s*128\);",
+              (
+                  "Color? oreColor = OreMarkerColor("
+                  "player.m_subsystemTerrain.Terrain, ore);\n"
+                  "                              "
+                  "if (!oreColor.HasValue) continue;\n"
+                  "                              "
+                  "Color color = oreColor.Value;"
+              ),
+              code,
+              count=1,
+              flags=re.DOTALL
+          )
+
+          if count != 1:
+              raise RuntimeError("Ore color logic missing")
+
+          code, count = re.subn(
+              r"2\.1f \* unit,\s*color,\s*false\);",
+              (
+                  "(diff > 2f ? 2.9f : "
+                  "diff < -2f ? 1.7f : 2.3f) * unit,\n"
+                  "                                  color,\n"
+                  "                                  false);"
+              ),
+              code,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError("Ore marker size missing")
+
+          path.write_text(code)
+
+          print("Fishing chest traps integrated")
+          print("Dynamic backpack capacity integrated")
+          print("Ore radar colors integrated")
+          PY
+
+      - name: Validate V4 source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          files = [
+              f for f in Path("SurvivalPlus").rglob("*.cs")
+              if "obj" not in f.parts
+              and "bin" not in f.parts
+          ]
+
+          code = "\n".join(
+              f.read_text() for f in files
+          )
+
+          checks = {
+              "Stack 999": "MaxStackSize = 999",
+              "Vein Miner 30": "MaxVeinBlocks = 30",
+              "HP": "DrawMobHealthBars(",
+              "Full map": "OpenWorldMap(",
+              "Cave map": "CaveColor(",
+              "Ore radar": "OreMarkerColor(",
+              "Waypoint": "class WaypointStorage",
+              "Death limit": "DeathHistory.Count > 3",
+              "Fish traps": "class TrapTimer",
+              "Rotten meat": "BaitType.RottenMeat",
+              "Rod durability": "DamageActiveTool(1)",
+              "Backpack": "class PlayerPack",
+              "54 slots": "SlotsCount => 54",
+              "Dynamic capacity": "UpdateCapacity(",
+              "Page controls": "SPNextPage",
+              "Voxel bags": "SPDiamondBackpackBlock",
+              "Voxel rods": "SPDiamondRodBlock"
+          }
+
+          for name, token in checks.items():
+              if token not in code:
+                  raise RuntimeError(
+                      "Missing source: " + name
+                  )
+
+              print("FOUND:", name)
+
+          pack = Path(
+              "SurvivalPlus/Backpack/PlayerPack.cs"
+          ).read_text()
+
+          if "new int[9]" in pack:
+              raise RuntimeError("Old storage array detected")
+
+          if "slot.GameWidget =" in pack:
+              raise RuntimeError("Read-only property detected")
+
+          print("Source files:", len(files))
+          PY
+
+      - name: Compile Integrated V4
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            -c Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package Integrated V4
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha4-V4.scmod \
+            modinfo.json SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha4-V4.scmod
+
+      - name: Download SurvivalPlus V4
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-V4
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Clean generated source
+        if: always()
+        run: |
+          rm -rf SurvivalPlus/bin SurvivalPlus/obj
+
+      - name: Download complete V4 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-V4-Source
+          path: |
+            SurvivalPlus/**/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Summary
+        run: |
+          echo "## SurvivalPlus Alpha 4 V4" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Backpack capacity: 9 to 54" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Automatic fishing chest traps" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Rotten meat bait supported" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Colored ore radar" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Previous V3 features inherited" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android testing required" >> "$GITHUB_STEP_SUMMARY"
