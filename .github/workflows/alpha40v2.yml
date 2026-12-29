@@ -1,0 +1,1188 @@
+name: SurvivalPlus Alpha 4 Integrated V2
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha40v2.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Download working Fixed source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          ID=$(gh api \
+            "repos/$REPO/actions/workflows/fix40.yml/runs?branch=main&status=success&per_page=30" \
+            --jq '.workflow_runs[0].id // empty')
+
+          test -n "$ID"
+
+          gh run download "$ID" \
+            --repo "$REPO" \
+            --name SurvivalPlus-Alpha4-Fixed-Source \
+            --dir previous
+
+      - name: Prepare V2 project
+        run: |
+          mkdir -p SurvivalPlus/Items package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          import json
+          import re
+
+          root = Path("previous")
+
+          projects = list(root.rglob("SurvivalPlus.csproj"))
+
+          if len(projects) != 1:
+              raise RuntimeError("Cannot locate Fixed project")
+
+          src = projects[0].parent
+          dest = Path("SurvivalPlus")
+
+          for f in src.rglob("*"):
+              if not f.is_file():
+                  continue
+
+              rel = f.relative_to(src)
+
+              if any(x in ("obj","bin") for x in rel.parts):
+                  continue
+
+              if f.suffix not in (".cs", ".csproj"):
+                  continue
+
+              target = dest / rel
+              target.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(f, target)
+
+              print("Imported:", rel)
+
+          infos = list(root.rglob("modinfo.json"))
+
+          if len(infos) != 1:
+              raise RuntimeError("Missing modinfo.json")
+
+          info = json.loads(infos[0].read_text())
+
+          info["Version"] = "0.4.0.4"
+
+          info["Description"] = (
+              "Alpha 4 Integrated V2 - Fishing Rods, "
+              "Voxel Backpack Items, Crafting, "
+              "Improved Touch UI, Exploration, "
+              "Vein Miner 30 and Stack 999"
+          )
+
+          Path("package/modinfo.json").write_text(
+              json.dumps(info, indent=2)
+          )
+
+          project = dest / "SurvivalPlus.csproj"
+
+          code = project.read_text()
+
+          code = re.sub(
+              r"<Version>[^<]+</Version>",
+              "<Version>0.4.0-preview.4</Version>",
+              code,
+              count=1
+          )
+
+          project.write_text(code)
+
+          print("V2 initialized successfully")
+          PY
+
+      - name: Restore API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create 3D voxel items
+        run: |
+          cat > SurvivalPlus/Items/VoxelItems.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Engine.Graphics;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public abstract class SPVoxelItem : Block
+              {
+                  protected SPVoxelItem(
+                      string name,
+                      string craftingId)
+                  {
+                      DefaultDisplayName = name;
+                      DefaultDescription = name;
+                      DefaultCategory = "Items";
+
+                      CraftingId = craftingId;
+
+                      StaticBlockIndex = false;
+                      MaxStacking = 1;
+                      IsPlaceable = false;
+                      IsCollidable = false;
+                      IsTransparent = true;
+                      IsGatherable = true;
+                      DefaultTextureSlot = 0;
+                      DefaultCreativeData = 0;
+
+                      DefaultIconViewScale = 1f;
+                      FirstPersonScale = 1f;
+                      InHandScale = 1f;
+                  }
+
+                  public override string GetDisplayName(
+                      SubsystemTerrain terrain,
+                      int value)
+                  {
+                      return DefaultDisplayName;
+                  }
+
+                  public override string GetDescription(
+                      int value)
+                  {
+                      return DefaultDescription;
+                  }
+
+                  public override int GetMaxStacking(
+                      int value)
+                  {
+                      return 1;
+                  }
+
+                  public override IEnumerable<int>
+                      GetCreativeValues()
+                  {
+                      if (BlockIndex > 0)
+                          yield return Terrain.MakeBlockValue(
+                              BlockIndex);
+                  }
+
+                  public override void GenerateTerrainVertices(
+                      BlockGeometryGenerator generator,
+                      TerrainGeometry geometry,
+                      int value,
+                      int x,
+                      int y,
+                      int z)
+                  {
+                  }
+
+                  protected static void Box(
+                      PrimitivesRenderer3D renderer,
+                      Matrix transform,
+                      float scale,
+                      Vector3 position,
+                      Vector3 dimensions,
+                      Color color,
+                      DrawBlockEnvironmentData environment)
+                  {
+                      Matrix local =
+                          Matrix.CreateTranslation(
+                              position.X * scale,
+                              position.Y * scale,
+                              position.Z * scale)
+                          * transform;
+
+                      int material =
+                          Terrain.MakeBlockValue(3);
+
+                      BlocksManager.DrawCubeBlock(
+                          renderer,
+                          material,
+                          dimensions * scale,
+                          ref local,
+                          color,
+                          color,
+                          environment);
+                  }
+              }
+
+              public abstract class SPFishingRod : SPVoxelItem
+              {
+                  public int Tier { get; }
+
+                  protected SPFishingRod(
+                      int tier,
+                      string name,
+                      string id)
+                      : base(name, id)
+                  {
+                      Tier = tier;
+
+                      Durability =
+                          FishingRules.Durability[tier] - 1;
+
+                      DefaultDescription =
+                          "Dung de cau ca. Cap " +
+                          (tier + 1);
+
+                      DefaultCategory = "Tools";
+                  }
+
+                  public override void DrawBlock(
+                      PrimitivesRenderer3D renderer,
+                      int value,
+                      Color color,
+                      float size,
+                      ref Matrix matrix,
+                      DrawBlockEnvironmentData environment)
+                  {
+                      Color trim = Tier switch
+                      {
+                          0 => new Color(175, 114, 61),
+                          1 => new Color(220, 128, 69),
+                          2 => new Color(211, 218, 226),
+                          _ => new Color(55, 239, 228)
+                      };
+
+                      Color wood =
+                          new Color(135, 86, 44);
+
+                      Color dark =
+                          new Color(63, 43, 34);
+
+                      float scale = size * 1.25f;
+
+                      for (int i = 0; i < 13; i++)
+                      {
+                          float x = -0.31f + i * 0.052f;
+                          float y = -0.37f + i * 0.062f;
+
+                          float width =
+                              i < 4 ? 0.092f : 0.058f;
+
+                          Color segment =
+                              i < 3
+                                  ? dark
+                                  : i % 4 == 0
+                                      ? trim
+                                      : wood;
+
+                          Box(
+                              renderer,
+                              matrix,
+                              scale,
+                              new Vector3(x, y, 0f),
+                              new Vector3(
+                                  width,
+                                  0.085f,
+                                  width),
+                              segment,
+                              environment);
+                      }
+
+                      Box(
+                          renderer,
+                          matrix,
+                          scale,
+                          new Vector3(
+                              -0.08f, -0.22f, 0f),
+                          new Vector3(
+                              0.17f, 0.13f, 0.12f),
+                          trim,
+                          environment);
+
+                      Box(
+                          renderer,
+                          matrix,
+                          scale,
+                          new Vector3(
+                              -0.08f, -0.22f, 0.07f),
+                          new Vector3(
+                              0.08f, 0.075f, 0.03f),
+                          dark,
+                          environment);
+
+                      Box(
+                          renderer,
+                          matrix,
+                          scale,
+                          new Vector3(
+                              0.315f, 0.20f, 0f),
+                          new Vector3(
+                              0.013f, 0.34f, 0.013f),
+                          new Color(225, 228, 235),
+                          environment);
+
+                      Box(
+                          renderer,
+                          matrix,
+                          scale,
+                          new Vector3(
+                              0.315f, 0.022f, 0f),
+                          new Vector3(
+                              0.062f, 0.065f, 0.062f),
+                          new Color(245, 65, 60),
+                          environment);
+
+                      Box(
+                          renderer,
+                          matrix,
+                          scale,
+                          new Vector3(
+                              0.315f, -0.035f, 0f),
+                          new Vector3(
+                              0.062f, 0.05f, 0.062f),
+                          new Color(240, 240, 240),
+                          environment);
+                  }
+              }
+
+              public sealed class SPWoodRodBlock : SPFishingRod
+              {
+                  public static int Index = -1;
+
+                  public SPWoodRodBlock()
+                      : base(0, "Can cau go", "spwoodrod")
+                  {
+                  }
+              }
+
+              public sealed class SPCopperRodBlock : SPFishingRod
+              {
+                  public static int Index = -1;
+
+                  public SPCopperRodBlock()
+                      : base(1, "Can cau dong", "spcopperrod")
+                  {
+                  }
+              }
+
+              public sealed class SPIronRodBlock : SPFishingRod
+              {
+                  public static int Index = -1;
+
+                  public SPIronRodBlock()
+                      : base(2, "Can cau sat", "spironrod")
+                  {
+                  }
+              }
+
+              public sealed class SPDiamondRodBlock : SPFishingRod
+              {
+                  public static int Index = -1;
+
+                  public SPDiamondRodBlock()
+                      : base(3, "Can cau kim cuong", "spdiamondrod")
+                  {
+                  }
+              }
+
+              public abstract class SPBackpackItem : SPVoxelItem
+              {
+                  public int Tier { get; }
+
+                  protected SPBackpackItem(
+                      int tier,
+                      string name,
+                      string id)
+                      : base(name, id)
+                  {
+                      Tier = tier;
+                      Durability = -1;
+                      IsNonDuplicable = true;
+
+                      DefaultDescription =
+                          "Balo cap " + (tier + 1) +
+                          ". Dung luong thiet ke: " +
+                          BackpackRules.GetCapacity(
+                              (BackpackTier)tier) +
+                          " o.";
+                  }
+
+                  public override void DrawBlock(
+                      PrimitivesRenderer3D renderer,
+                      int value,
+                      Color color,
+                      float size,
+                      ref Matrix matrix,
+                      DrawBlockEnvironmentData environment)
+                  {
+                      Color body = Tier switch
+                      {
+                          0 => new Color(201, 176, 131),
+                          1 => new Color(131, 77, 42),
+                          2 => new Color(115, 70, 47),
+                          3 => new Color(73, 78, 89),
+                          _ => new Color(38, 55, 69)
+                      };
+
+                      Color trim = Tier switch
+                      {
+                          0 => new Color(147, 112, 73),
+                          1 => new Color(193, 139, 85),
+                          2 => new Color(235, 144, 75),
+                          3 => new Color(218, 225, 230),
+                          _ => new Color(64, 235, 225)
+                      };
+
+                      Color belt =
+                          new Color(64, 45, 33);
+
+                      float scale = size * 1.15f;
+
+                      Box(renderer, matrix, scale,
+                          new Vector3(0f, 0f, 0f),
+                          new Vector3(0.54f, 0.65f, 0.25f),
+                          body, environment);
+
+                      Box(renderer, matrix, scale,
+                          new Vector3(0f, 0.245f, 0.06f),
+                          new Vector3(0.58f, 0.20f, 0.27f),
+                          trim, environment);
+
+                      Box(renderer, matrix, scale,
+                          new Vector3(0f, -0.12f, 0.17f),
+                          new Vector3(0.40f, 0.25f, 0.13f),
+                          body, environment);
+
+                      Box(renderer, matrix, scale,
+                          new Vector3(0f, -0.02f, 0.245f),
+                          new Vector3(0.40f, 0.045f, 0.03f),
+                          trim, environment);
+
+                      for (int side = -1; side <= 1; side += 2)
+                      {
+                          Box(renderer, matrix, scale,
+                              new Vector3(
+                                  side * 0.16f, 0f, -0.16f),
+                              new Vector3(
+                                  0.065f, 0.54f, 0.07f),
+                              belt, environment);
+
+                          Box(renderer, matrix, scale,
+                              new Vector3(
+                                  side * 0.16f, 0.22f, 0.21f),
+                              new Vector3(
+                                  0.065f, 0.23f, 0.035f),
+                              belt, environment);
+
+                          Box(renderer, matrix, scale,
+                              new Vector3(
+                                  side * 0.16f, 0.12f, 0.24f),
+                              new Vector3(
+                                  0.085f, 0.075f, 0.045f),
+                              trim, environment);
+
+                          if (Tier >= 1)
+                          {
+                              Box(renderer, matrix, scale,
+                                  new Vector3(
+                                      side * 0.31f, -0.11f, 0f),
+                                  new Vector3(
+                                      0.12f, 0.29f, 0.20f),
+                                  body, environment);
+
+                              Box(renderer, matrix, scale,
+                                  new Vector3(
+                                      side * 0.31f, 0.04f, 0f),
+                                  new Vector3(
+                                      0.13f, 0.055f, 0.21f),
+                                  trim, environment);
+                          }
+                      }
+
+                      Box(renderer, matrix, scale,
+                          new Vector3(0f, 0.37f, 0f),
+                          new Vector3(0.22f, 0.055f, 0.065f),
+                          belt, environment);
+
+                      if (Tier >= 2)
+                      {
+                          Box(renderer, matrix, scale,
+                              new Vector3(0f, -0.30f, 0f),
+                              new Vector3(
+                                  0.58f, 0.065f, 0.285f),
+                              trim, environment);
+                      }
+                  }
+              }
+
+              public sealed class SPClothBackpackBlock
+                  : SPBackpackItem
+              {
+                  public static int Index = -1;
+
+                  public SPClothBackpackBlock()
+                      : base(0, "Balo vai", "spclothpack") {}
+              }
+
+              public sealed class SPLeatherBackpackBlock
+                  : SPBackpackItem
+              {
+                  public static int Index = -1;
+
+                  public SPLeatherBackpackBlock()
+                      : base(1, "Balo da", "spleatherpack") {}
+              }
+
+              public sealed class SPCopperBackpackBlock
+                  : SPBackpackItem
+              {
+                  public static int Index = -1;
+
+                  public SPCopperBackpackBlock()
+                      : base(2, "Balo dong", "spcopperpack") {}
+              }
+
+              public sealed class SPIronBackpackBlock
+                  : SPBackpackItem
+              {
+                  public static int Index = -1;
+
+                  public SPIronBackpackBlock()
+                      : base(3, "Balo sat", "spironpack") {}
+              }
+
+              public sealed class SPDiamondBackpackBlock
+                  : SPBackpackItem
+              {
+                  public static int Index = -1;
+
+                  public SPDiamondBackpackBlock()
+                      : base(4, "Balo kim cuong", "spdiamondpack") {}
+              }
+          }
+          EOF
+
+      - name: Create crafting recipes
+        run: |
+          cat > SurvivalPlus/Items/AdventureRecipes.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private void RegisterAdventureRecipes()
+                  {
+                      ModsManager.RegisterHook(
+                          "CraftingRecipesManagerInitialized",
+                          this);
+                  }
+
+                  private static Block FindMaterial(
+                      params string[] names)
+                  {
+                      foreach (Block block in BlocksManager.Blocks)
+                      {
+                          if (block == null ||
+                              block.BlockIndex <= 0)
+                              continue;
+
+                          foreach (string name in names)
+                          {
+                              if (string.Equals(
+                                  block.GetType().Name,
+                                  name,
+                                  StringComparison.OrdinalIgnoreCase))
+                              {
+                                  return block;
+                              }
+                          }
+                      }
+
+                      return null;
+                  }
+
+                  private static Block FindCustom<T>()
+                      where T : Block
+                  {
+                      foreach (Block block in BlocksManager.Blocks)
+                      {
+                          if (block is T)
+                              return block;
+                      }
+
+                      return null;
+                  }
+
+                  private static void Recipe(
+                      List<CraftingRecipe> recipes,
+                      Block result,
+                      string pattern,
+                      Dictionary<char, Block> resources)
+                  {
+                      if (result == null ||
+                          result.BlockIndex <= 0 ||
+                          pattern.Length != 9)
+                          return;
+
+                      int resultValue =
+                          Terrain.MakeBlockValue(result.BlockIndex);
+
+                      foreach (CraftingRecipe previous in recipes)
+                      {
+                          if (previous.ResultValue == resultValue)
+                              return;
+                      }
+
+                      CraftingRecipe recipe =
+                          new CraftingRecipe
+                          {
+                              ResultValue = resultValue,
+                              ResultCount = 1,
+                              RequiredHeatLevel = 0f,
+                              RequiredPlayerLevel = 1f,
+                              Description =
+                                  result.DefaultDisplayName
+                          };
+
+                      for (int i = 0; i < 9; i++)
+                      {
+                          char key = pattern[i];
+
+                          if (key == ' ')
+                              continue;
+
+                          if (!resources.TryGetValue(
+                              key,
+                              out Block material) ||
+                              material == null)
+                              return;
+
+                          string id = material.GetCraftingId(
+                              Terrain.MakeBlockValue(
+                                  material.BlockIndex));
+
+                          if (string.IsNullOrWhiteSpace(id))
+                              return;
+
+                          recipe.Ingredients[i] = id;
+                      }
+
+                      recipes.Add(recipe);
+                  }
+
+                  public override void
+                      CraftingRecipesManagerInitialized()
+                  {
+                      List<CraftingRecipe> recipes =
+                          CraftingRecipesManager.Recipes;
+
+                      Block stick = FindMaterial("StickBlock");
+
+                      Block thread = FindMaterial(
+                          "StringBlock",
+                          "RopeBlock");
+
+                      Block copper = FindMaterial(
+                          "CopperIngotBlock");
+
+                      Block iron = FindMaterial(
+                          "IronIngotBlock");
+
+                      Block diamond = FindMaterial(
+                          "DiamondChunkBlock",
+                          "DiamondBlock");
+
+                      Block cloth = FindMaterial(
+                          "CanvasBlock",
+                          "FabricBlock",
+                          "CottonBlock");
+
+                      Block leather = FindMaterial(
+                          "LeatherBlock");
+
+                      Block woodRod =
+                          FindCustom<SPWoodRodBlock>();
+
+                      Block copperRod =
+                          FindCustom<SPCopperRodBlock>();
+
+                      Block ironRod =
+                          FindCustom<SPIronRodBlock>();
+
+                      Block diamondRod =
+                          FindCustom<SPDiamondRodBlock>();
+
+                      Recipe(
+                          recipes,
+                          woodRod,
+                          "  s" +
+                          " st" +
+                          "s t",
+                          new Dictionary<char, Block>
+                          {
+                              ['s'] = stick,
+                              ['t'] = thread
+                          });
+
+                      Block[] rods =
+                      {
+                          woodRod,
+                          copperRod,
+                          ironRod,
+                          diamondRod
+                      };
+
+                      Block[] resources =
+                      {
+                          copper, iron, diamond
+                      };
+
+                      for (int i = 0; i < 3; i++)
+                      {
+                          Recipe(
+                              recipes,
+                              rods[i + 1],
+                              " m " +
+                              "mrm" +
+                              " t ",
+                              new Dictionary<char, Block>
+                              {
+                                  ['m'] = resources[i],
+                                  ['r'] = rods[i],
+                                  ['t'] = thread
+                              });
+                      }
+
+                      Block[] packs =
+                      {
+                          FindCustom<SPClothBackpackBlock>(),
+                          FindCustom<SPLeatherBackpackBlock>(),
+                          FindCustom<SPCopperBackpackBlock>(),
+                          FindCustom<SPIronBackpackBlock>(),
+                          FindCustom<SPDiamondBackpackBlock>()
+                      };
+
+                      Recipe(
+                          recipes,
+                          packs[0],
+                          "ctc" +
+                          "c c" +
+                          "ccc",
+                          new Dictionary<char, Block>
+                          {
+                              ['c'] = cloth,
+                              ['t'] = thread
+                          });
+
+                      Recipe(
+                          recipes,
+                          packs[1],
+                          "ltl" +
+                          "lpl" +
+                          "lll",
+                          new Dictionary<char, Block>
+                          {
+                              ['l'] = leather,
+                              ['t'] = thread,
+                              ['p'] = packs[0]
+                          });
+
+                      for (int i = 0; i < 3; i++)
+                      {
+                          Recipe(
+                              recipes,
+                              packs[i + 2],
+                              " m " +
+                              "mpm" +
+                              " m ",
+                              new Dictionary<char, Block>
+                              {
+                                  ['m'] = resources[i],
+                                  ['p'] = packs[i + 1]
+                              });
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Integrate new items and improve UI
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          root = Path("SurvivalPlus")
+
+          def sub(code, pattern, replacement):
+              code, n = re.subn(
+                  pattern,
+                  replacement,
+                  code,
+                  count=1
+              )
+
+              if n != 1:
+                  raise RuntimeError(
+                      "Cannot locate: " + pattern
+                  )
+
+              return code
+
+          path = root / "SurvivalPlusLoader.cs"
+
+          code = path.read_text()
+
+          code = sub(
+              code,
+              r"RegisterAlphaHooks\(\);",
+              "RegisterAlphaHooks();\n"
+              "            RegisterAdventureRecipes();"
+          )
+
+          path.write_text(code)
+
+          path = root / "Fishing/FishingPrototype.cs"
+
+          code = path.read_text()
+
+          code = sub(
+              code,
+              r"public bool Active;",
+              "public bool Active;\n"
+              "            public int RodValue;\n"
+              "            public int RodSlot;"
+          )
+
+          code = sub(
+              code,
+              r"out Vector3 result\)",
+              "out Vector3 result, int range)"
+          )
+
+          code = sub(
+              code,
+              r"d <= 8f;",
+              "d <= range;"
+          )
+
+          code = sub(
+              code,
+              r"FishingSession session\s*=\s*state\.Fishing;",
+              (
+                  "FishingSession session = state.Fishing;\n"
+                  "            ComponentMiner miner = "
+                  "player.ComponentMiner;\n"
+                  "            int active = miner.ActiveBlockValue;\n"
+                  "            SPFishingRod rod = "
+                  "BlocksManager.Blocks[Terrain.ExtractContents(active)] "
+                  "as SPFishingRod;\n"
+                  "            if (rod == null) return;"
+              )
+          )
+
+          code = sub(
+              code,
+              r"out Vector3 target\)\)",
+              "out Vector3 target, "
+              "FishingRules.CastRange[rod.Tier]))"
+          )
+
+          code = sub(
+              code,
+              r"FishingTier\.Wood,",
+              "(FishingTier)rod.Tier,"
+          )
+
+          code = sub(
+              code,
+              r"session\.Active = true;",
+              "session.RodValue = active;\n"
+              "            session.RodSlot = "
+              "miner.Inventory.ActiveSlotIndex;\n"
+              "            session.Active = true;"
+          )
+
+          code = sub(
+              code,
+              r"session\.Active = false;",
+              (
+                  "session.Active = false;\n"
+                  "                if (session.RodValue != active ||\n"
+                  "                    session.RodSlot != "
+                  "miner.Inventory.ActiveSlotIndex)\n"
+                  "                    return;\n"
+                  "                miner.DamageActiveTool(1);"
+              )
+          )
+
+          code = sub(
+              code,
+              r"bool fishingTool\s*=\s*"
+              r"Terrain\.ExtractContents\(\s*"
+              r"player\.ComponentMiner\.ActiveBlockValue\)"
+              r"\s*== StickBlock\.Index;",
+              (
+                  "int toolValue = "
+                  "player.ComponentMiner.ActiveBlockValue;\n"
+                  "            SPFishingRod activeRod = "
+                  "BlocksManager.Blocks["
+                  "Terrain.ExtractContents(toolValue)] "
+                  "as SPFishingRod;\n"
+                  "            bool fishingTool = activeRod != null;"
+              )
+          )
+
+          code = sub(
+              code,
+              r"if \(!canFish \|\|",
+              (
+                  "if (!canFish ||\n"
+                  "                (fishing.Active &&\n"
+                  "                 (fishing.RodValue != toolValue ||\n"
+                  "                  fishing.RodSlot !=\n"
+                  "                  player.ComponentMiner.Inventory."
+                  "ActiveSlotIndex)) ||"
+              )
+          )
+
+          code = sub(
+              code,
+              r"fishing\.FloatPosition\) > 144f",
+              (
+                  "fishing.FloatPosition) > "
+                  "MathF.Pow("
+                  "FishingRules.CastRange[activeRod.Tier] + 4f, "
+                  "2f)"
+              )
+          )
+
+          code = sub(
+              code,
+              r"state\.FishButton\.IsVisible\s*=",
+              (
+                  "Vector2 viewSize = "
+                  "player.GuiWidget.ActualSize;\n"
+                  "            float jumpX = Math.Clamp("
+                  "viewSize.X * 0.032f, 24f, 60f);\n"
+                  "            float jumpY = Math.Clamp("
+                  "viewSize.Y * 0.225f, 90f, 190f);\n"
+                  "            state.FishButton.Margin = "
+                  "new Vector2(jumpX + 110f, jumpY + 14f);\n"
+                  "            state.FishButton.Size = "
+                  "new Vector2(96f, 58f);\n"
+                  "            state.FishButton.IsVisible ="
+              )
+          )
+
+          code = sub(
+              code,
+              r"state\.PackButton\.IsVisible\s*=",
+              (
+                  "state.PackButton.Margin = new Vector2("
+                  "Math.Max(12f, viewSize.X * 0.12f), 16f);\n"
+                  "            state.PackButton.IsVisible ="
+              )
+          )
+
+          code = sub(
+              code,
+              r"if \(state\.FishButton\.IsVisible &&",
+              (
+                  "bool bite = fishing.Active && "
+                  "now >= fishing.BiteTime;\n"
+                  "            state.FishButton.Color = bite\n"
+                  "                ? new Color(255, 225, 60)\n"
+                  "                : new Color(115, 220, 255);\n"
+                  "            if (state.FishButton.IsVisible &&"
+              )
+          )
+
+          code = code.replace(
+              "KE0 NGAY!",
+              "KEO NGAY!"
+          )
+
+          code = code.replace(
+              "new Vector2(5f * unit)",
+              "new Vector2(7.5f * unit)"
+          )
+
+          code = code.replace(
+              "new Vector2(3.5f * unit)",
+              "new Vector2(5.25f * unit)"
+          )
+
+          code = sub(
+              code,
+              r"if \(biting\)\s*p\.Y \+= 8f \* unit;",
+              (
+                  "p.Y += MathF.Sin((float)("
+                  "Environment.TickCount64 % 60000) "
+                  "* 0.004f) * 2.5f * unit;\n"
+                  "            if (biting)\n"
+                  "            {\n"
+                  "                p.Y += 9f * unit;\n"
+                  "                float ripple = 9f + "
+                  "(Environment.TickCount64 % 700) / 35f;\n"
+                  "                batch.QueueEllipse("
+                  "p, new Vector2(ripple * unit, "
+                  "ripple * 0.42f * unit), 0f, "
+                  "new Color(125,220,255,175), 24);\n"
+                  "            }"
+              )
+          )
+
+          path.write_text(code)
+
+          path = root / "ExplorationHUD.cs"
+
+          code = path.read_text()
+
+          code = sub(
+              code,
+              r"if \(!open\)",
+              (
+                  "bool inventoryOpen = "
+                  "gui.ModalPanelWidget is FullInventoryWidget;\n"
+                  "            if (inventoryOpen)\n"
+                  "            {\n"
+                  "                if (!hiddenMapHud.TryGetValue("
+                  "data, out MapHudState inventoryHud))\n"
+                  "                {\n"
+                  "                    inventoryHud = "
+                  "new MapHudState { Gui = gui };\n"
+                  "                    hiddenMapHud[data] = inventoryHud;\n"
+                  "                }\n"
+                  "                inventoryHud.Hide("
+                  "gui.m_backButtonWidget, gui.ModalPanelWidget);\n"
+                  "                inventoryHud.Hide("
+                  "gui.m_moreButtonWidget, gui.ModalPanelWidget);\n"
+                  "                inventoryHud.Hide("
+                  "gui.m_moveContainerWidget, gui.ModalPanelWidget);\n"
+                  "                return;\n"
+                  "            }\n"
+                  "            if (!open)"
+              )
+          )
+
+          path.write_text(code)
+
+          print("Fishing rods integrated")
+          print("Voxel item source added")
+          print("Recipe registration added")
+          print("Touch UI adjusted")
+          PY
+
+      - name: Validate source integration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          files = [
+              f for f in Path("SurvivalPlus").rglob("*.cs")
+              if "obj" not in f.parts
+              and "bin" not in f.parts
+          ]
+
+          code = "\n".join(
+              f.read_text() for f in files
+          )
+
+          checks = [
+              "SPWoodRodBlock",
+              "SPCopperRodBlock",
+              "SPIronRodBlock",
+              "SPDiamondRodBlock",
+              "SPClothBackpackBlock",
+              "SPLeatherBackpackBlock",
+              "SPCopperBackpackBlock",
+              "SPIronBackpackBlock",
+              "SPDiamondBackpackBlock",
+              "RegisterAdventureRecipes",
+              "MaxVeinBlocks = 30",
+              "MaxStackSize = 999",
+              "DeathHistory.Count > 3",
+              "DrawMobHealthBars",
+              "class PlayerPack",
+              "class ExploreCache",
+              "HandleMapPan",
+              "DrawFishingFloat"
+          ]
+
+          for item in checks:
+              if item not in code:
+                  raise RuntimeError(
+                      "Missing source: " + item
+                  )
+              print("FOUND:", item)
+
+          print("C# files:", len(files))
+          PY
+
+      - name: Compile Integrated V2
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            -c Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package Integrated V2
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha4-V2.scmod \
+            modinfo.json SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha4-V2.scmod
+
+      - name: Download SurvivalPlus V2
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-V2
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Save V2 source
+        if: always()
+        run: |
+          rm -rf SurvivalPlus/bin SurvivalPlus/obj
+
+      - name: Download V2 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-V2-Source
+          path: |
+            SurvivalPlus/**/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Summary
+        run: |
+          echo "## SurvivalPlus Alpha 4 V2" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 4 fishing rod classes" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 5 backpack item classes" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Voxel item rendering" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Crafting registration" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Improved fishing UI" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android testing required" >> "$GITHUB_STEP_SUMMARY"
