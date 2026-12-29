@@ -1,0 +1,1177 @@
+name: SurvivalPlus Alpha 4.0 Build 2
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha40b2.yml'
+      - '.github/workflows/alpha40b2.yaml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Find Alpha 4 Build 1 source
+        id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          RUN_ID=""
+
+          for ID in $(gh api \
+            "repos/$REPO/actions/workflows/alpha40.yml/runs?branch=main&per_page=20" \
+            --jq '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | .id'); do
+
+            FOUND=$(gh api \
+              "repos/$REPO/actions/runs/$ID/artifacts" \
+              --jq '[.artifacts[] | select(.name == "SurvivalPlus-Alpha4-Build1-Source" and .expired == false)] | length')
+
+            if [ "$FOUND" -gt 0 ]; then
+              RUN_ID="$ID"
+              break
+            fi
+          done
+
+          if [ -z "$RUN_ID" ]; then
+            echo "Build 1 source artifact unavailable"
+            exit 1
+          fi
+
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "Source run: $RUN_ID"
+
+      - name: Download Build 1 source
+        uses: actions/download-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Build1-Source
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          path: previous
+
+      - name: Prepare Build 2 source
+        run: |
+          mkdir -p SurvivalPlus package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import shutil
+          import json
+          import re
+
+          root = Path("previous")
+
+          projects = list(root.rglob("SurvivalPlus.csproj"))
+
+          if len(projects) != 1:
+              raise RuntimeError("Build 1 project not found")
+
+          source_root = projects[0].parent
+          target_root = Path("SurvivalPlus")
+
+          for file in source_root.rglob("*"):
+              if not file.is_file():
+                  continue
+
+              relative = file.relative_to(source_root)
+
+              if any(part in ("bin", "obj", ".git")
+                     for part in relative.parts):
+                  continue
+
+              if file.suffix not in (".cs", ".csproj"):
+                  continue
+
+              target = target_root / relative
+              target.parent.mkdir(parents=True, exist_ok=True)
+
+              shutil.copyfile(file, target)
+              print("Imported:", relative)
+
+          infofiles = list(root.rglob("modinfo.json"))
+
+          if len(infofiles) != 1:
+              raise RuntimeError("modinfo.json not found")
+
+          info = json.loads(
+              infofiles[0].read_text(encoding="utf-8")
+          )
+
+          info["Version"] = "0.4.0.2"
+
+          info["Description"] = (
+              "Alpha 4 Build 2 - Wide World Map, "
+              "Touch Navigation, Clean HUD, "
+              "Mob HP, Vein Miner 30, Stack 999"
+          )
+
+          Path("package/modinfo.json").write_text(
+              json.dumps(info, indent=2),
+              encoding="utf-8"
+          )
+
+          required = [
+              "AdvancedMap.cs",
+              "WorldMap.cs",
+              "MapSurface.cs",
+              "WaypointStorage.cs",
+              "AlphaFeatures.cs",
+              "CleanUI.cs",
+              "TouchControls.cs",
+              "SurvivalPlusLoader.cs",
+              "Combat/MobHealthBars.cs",
+              "Fishing/FishingRules.cs",
+              "Backpack/BackpackRules.cs"
+          ]
+
+          for name in required:
+              if not (target_root / name).is_file():
+                  raise RuntimeError("Missing source: " + name)
+
+          def once(text, old, new):
+              if text.count(old) != 1:
+                  raise RuntimeError(
+                      "Source mismatch: " + old
+                  )
+              return text.replace(old, new, 1)
+
+          project = target_root / "SurvivalPlus.csproj"
+          text = project.read_text(encoding="utf-8")
+
+          text, count = re.subn(
+              r"<Version>[^<]+</Version>",
+              "<Version>0.4.0-alpha.2</Version>",
+              text,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError("Version not found")
+
+          project.write_text(text, encoding="utf-8")
+
+          path = target_root / "AlphaFeatures.cs"
+          text = path.read_text(encoding="utf-8")
+
+          text, count = re.subn(
+              r"int remaining\s*=\s*durability\s*-\s*"
+              r"damage\s*-\s*Math\.Max\(0,\s*initialDamage\);",
+              "int remaining = durability - damage + 1 "
+              "- Math.Max(0, initialDamage);",
+              text,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError("Durability calculation not found")
+
+          path.write_text(text, encoding="utf-8")
+
+          path = target_root / "TouchControls.cs"
+          text = path.read_text(encoding="utf-8")
+
+          text = once(
+              text,
+              "UpdateWorldMap(gui, player, visible);",
+              "UpdateWorldMap(gui, player, visible);\n"
+              "            UpdateExplorationHUD(gui, player);"
+          )
+
+          text = once(
+              text,
+              "touchControls.Clear();",
+              "RestoreExplorationHUD();\n"
+              "            touchControls.Clear();"
+          )
+
+          path.write_text(text, encoding="utf-8")
+
+          path = target_root / "WorldMap.cs"
+          text = path.read_text(encoding="utf-8")
+
+          text = once(
+              text,
+              "public bool Alive = true;",
+              "public bool Alive = true;\n"
+              "            public int? PanId;\n"
+              "            public Vector2 LastPan;\n"
+              "            public bool Panning;"
+          )
+
+          text = once(
+              text,
+              "HandleMapButtons(state);",
+              "HandleMapButtons(state);\n"
+              "                if (gui.ModalPanelWidget == state.Panel)\n"
+              "                    HandleMapPan(state);"
+          )
+
+          text = once(
+              text,
+              "state.Buttons.Clear();",
+              "state.PanId = null;\n"
+              "            state.Panning = false;\n"
+              "            state.Buttons.Clear();"
+          )
+
+          text = once(
+              text,
+              "state.Panel = new CanvasWidget",
+              "state.Panel = new CanvasWidget"
+          )
+
+          path.write_text(text, encoding="utf-8")
+
+          path = target_root / "AdvancedMap.cs"
+          text = path.read_text(encoding="utf-8")
+
+          if "DeathHistory.Count > 3" not in text:
+              raise RuntimeError("Death history limit mismatch")
+
+          if "DrawMobHealthBars(" not in text:
+              raise RuntimeError("Mob health integration missing")
+
+          print("Alpha 4 Build 2 integration complete")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Create Full Map HUD controller
+        run: |
+          cat > SurvivalPlus/ExplorationHUD.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using Engine;
+          using Engine.Input;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class HiddenWidgetState
+                  {
+                      public bool Visible;
+                      public bool Enabled;
+                  }
+
+                  private sealed class MapHudState
+                  {
+                      public ComponentGui Gui;
+
+                      public readonly Dictionary<
+                          Widget, HiddenWidgetState>
+                          Hidden =
+                              new Dictionary<
+                                  Widget, HiddenWidgetState>();
+
+                      public void Hide(
+                          Widget widget,
+                          Widget mapPanel)
+                      {
+                          if (widget == null ||
+                              mapPanel == null ||
+                              widget == mapPanel)
+                          {
+                              return;
+                          }
+
+                          Widget cursor = mapPanel;
+
+                          while (cursor != null)
+                          {
+                              if (cursor == widget)
+                                  return;
+
+                              cursor = cursor.ParentWidget;
+                          }
+
+                          if (!Hidden.ContainsKey(widget))
+                          {
+                              Hidden.Add(
+                                  widget,
+                                  new HiddenWidgetState
+                                  {
+                                      Visible = widget.IsVisible,
+                                      Enabled = widget.IsEnabled
+                                  });
+                          }
+
+                          widget.IsVisible = false;
+                          widget.IsEnabled = false;
+                      }
+
+                      public void Restore()
+                      {
+                          foreach (var pair in Hidden)
+                          {
+                              pair.Key.IsVisible =
+                                  pair.Value.Visible;
+
+                              pair.Key.IsEnabled =
+                                  pair.Value.Enabled;
+                          }
+
+                          Hidden.Clear();
+                      }
+                  }
+
+                  private readonly Dictionary<
+                      PlayerData, MapHudState>
+                      hiddenMapHud =
+                          new Dictionary<
+                              PlayerData, MapHudState>();
+
+                  private void UpdateExplorationHUD(
+                      ComponentGui gui,
+                      ComponentPlayer player)
+                  {
+                      if (player?.PlayerData == null ||
+                          gui == null)
+                      {
+                          return;
+                      }
+
+                      PlayerData data = player.PlayerData;
+
+                      bool open =
+                          worldMaps.TryGetValue(
+                              data,
+                              out WorldMapState map)
+                          && map.Panel != null
+                          && gui.ModalPanelWidget == map.Panel;
+
+                      if (!open)
+                      {
+                          if (hiddenMapHud.TryGetValue(
+                              data,
+                              out MapHudState previous))
+                          {
+                              previous.Restore();
+                              hiddenMapHud.Remove(data);
+                          }
+
+                          return;
+                      }
+
+                      if (!hiddenMapHud.TryGetValue(
+                          data,
+                          out MapHudState state))
+                      {
+                          state = new MapHudState
+                          {
+                              Gui = gui
+                          };
+
+                          hiddenMapHud.Add(data, state);
+                      }
+
+                      if (state.Gui != gui)
+                      {
+                          state.Restore();
+                          state.Gui = gui;
+                      }
+
+                      Widget panel = map.Panel;
+
+                      state.Hide(gui.ControlsContainerWidget, panel);
+
+                      state.Hide(gui.ShortInventoryWidget, panel);
+
+                      state.Hide(gui.HealthBarWidget, panel);
+
+                      state.Hide(gui.FoodBarWidget, panel);
+
+                      state.Hide(gui.TemperatureBarWidget, panel);
+
+                      state.Hide(gui.LevelLabelWidget, panel);
+
+                      state.Hide(gui.m_backButtonWidget, panel);
+
+                      state.Hide(gui.m_moreButtonWidget, panel);
+
+                      state.Hide(gui.m_moreContentsWidget, panel);
+
+                      state.Hide(gui.m_inventoryButtonWidget, panel);
+
+                      state.Hide(gui.m_clothingButtonWidget, panel);
+
+                      state.Hide(gui.m_crouchButtonWidget, panel);
+
+                      state.Hide(gui.m_mountButtonWidget, panel);
+
+                      state.Hide(gui.m_editItemButton, panel);
+
+                      state.Hide(gui.m_moveContainerWidget, panel);
+
+                      state.Hide(gui.m_lookContainerWidget, panel);
+
+                      state.Hide(gui.m_cameraButtonWidget, panel);
+
+                      state.Hide(gui.m_creativeFlyButtonWidget, panel);
+                  }
+
+                  private void RestoreExplorationHUD()
+                  {
+                      foreach (var pair in hiddenMapHud)
+                          pair.Value.Restore();
+
+                      hiddenMapHud.Clear();
+                  }
+
+                  private static bool IsMapButtonArea(
+                      WorldMapState state,
+                      Vector2 screenPoint)
+                  {
+                      foreach (var pair in state.Buttons)
+                      {
+                          BitmapButtonWidget button =
+                              pair.Value;
+
+                          if (button == null ||
+                              !button.IsVisibleGlobal)
+                          {
+                              continue;
+                          }
+
+                          Vector2 local =
+                              button.ScreenToWidget(screenPoint);
+
+                          if (local.X >= -5f &&
+                              local.Y >= -5f &&
+                              local.X <= button.ActualSize.X + 5f &&
+                              local.Y <= button.ActualSize.Y + 5f)
+                          {
+                              return true;
+                          }
+                      }
+
+                      return false;
+                  }
+
+                  private static void HandleMapPan(
+                      WorldMapState state)
+                  {
+                      if (state.Panel == null ||
+                          state.Player?.GameWidget == null ||
+                          state.Surface == null)
+                      {
+                          return;
+                      }
+
+                      if (DialogsManager.HasDialogs(
+                          state.Player.GuiWidget))
+                      {
+                          state.PanId = null;
+                          state.Panning = false;
+                          return;
+                      }
+
+                      var touches =
+                          state.Player.GameWidget.Input.TouchLocations;
+
+                      bool found = false;
+
+                      foreach (var touch in touches)
+                      {
+                          if (touch.State ==
+                              TouchLocationState.Pressed &&
+                              !state.PanId.HasValue)
+                          {
+                              if (IsMapButtonArea(
+                                  state,
+                                  touch.Position))
+                              {
+                                  continue;
+                              }
+
+                              Vector2 local =
+                                  state.Surface.ScreenToWidget(
+                                      touch.Position);
+
+                              Vector2 bounds =
+                                  state.Surface.ActualSize;
+
+                              if (local.X < 0f ||
+                                  local.Y < 0f ||
+                                  local.X > bounds.X ||
+                                  local.Y > bounds.Y)
+                              {
+                                  continue;
+                              }
+
+                              state.PanId = touch.Id;
+                              state.LastPan = local;
+                              state.Panning = false;
+
+                              found = true;
+                              continue;
+                          }
+
+                          if (!state.PanId.HasValue ||
+                              touch.Id != state.PanId.Value)
+                          {
+                              continue;
+                          }
+
+                          found = true;
+
+                          if (touch.State ==
+                              TouchLocationState.Released)
+                          {
+                              state.PanId = null;
+                              state.Panning = false;
+
+                              state.Surface.NextRefresh = 0;
+
+                              continue;
+                          }
+
+                          Vector2 point =
+                              state.Surface.ScreenToWidget(
+                                  touch.Position);
+
+                          Vector2 movement =
+                              point - state.LastPan;
+
+                          if (!state.Panning)
+                          {
+                              float lengthSquared =
+                                  movement.X * movement.X +
+                                  movement.Y * movement.Y;
+
+                              if (lengthSquared < 16f)
+                                  continue;
+
+                              state.Panning = true;
+                          }
+
+                          float mapHeight =
+                              state.Surface.ActualSize.Y;
+
+                          if (mapHeight <= 1f)
+                              continue;
+
+                          float blockPerUnit =
+                              (state.Range * 2f) / mapHeight;
+
+                          state.CenterX = Math.Clamp(
+                              state.CenterX -
+                              movement.X * blockPerUnit,
+                              -10000000f,
+                              10000000f);
+
+                          state.CenterZ = Math.Clamp(
+                              state.CenterZ -
+                              movement.Y * blockPerUnit,
+                              -10000000f,
+                              10000000f);
+
+                          state.LastPan = point;
+                      }
+
+                      if (!found)
+                      {
+                          state.PanId = null;
+                          state.Panning = false;
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Create wide Full Map
+        run: |
+          cat > SurvivalPlus/MapSurface.cs <<'EOF'
+          using System;
+          using Engine;
+          using Engine.Graphics;
+          using Engine.Media;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private sealed class MapSurface : Widget
+                  {
+                      private const int MapRows = 64;
+                      private const int MaxColumns = 176;
+
+                      private readonly Color[,] cells =
+                          new Color[MaxColumns, MapRows];
+
+                      private readonly SurvivalPlusLoader owner;
+                      private readonly WorldMapState state;
+                      private readonly Vector2 requestedSize;
+
+                      private int columns;
+                      private int cachedRange;
+
+                      private float cachedX;
+                      private float cachedZ;
+                      private float cachedAspect;
+
+                      public long NextRefresh;
+
+                      public MapSurface(
+                          SurvivalPlusLoader owner,
+                          WorldMapState state,
+                          Vector2 size)
+                      {
+                          this.owner = owner;
+                          this.state = state;
+
+                          requestedSize = size;
+
+                          IsHitTestVisible = true;
+                          IsDrawRequired = true;
+                      }
+
+                      public override void MeasureOverride(
+                          Vector2 availableSize)
+                      {
+                          DesiredSize = requestedSize;
+
+                          IsDrawRequired = true;
+                      }
+
+                      private void RefreshTerrain(
+                          Terrain terrain,
+                          float aspect)
+                      {
+                          long now = Environment.TickCount64;
+
+                          bool moved =
+                              MathF.Abs(state.CenterX - cachedX)
+                                  > 0.25f ||
+                              MathF.Abs(state.CenterZ - cachedZ)
+                                  > 0.25f;
+
+                          bool changed =
+                              cachedRange != state.Range ||
+                              MathF.Abs(cachedAspect - aspect)
+                                  > 0.01f;
+
+                          if (!changed && now < NextRefresh)
+                              return;
+
+                          cachedRange = state.Range;
+                          cachedX = state.CenterX;
+                          cachedZ = state.CenterZ;
+                          cachedAspect = aspect;
+
+                          NextRefresh = now +
+                              (state.Panning || moved
+                                  ? 120
+                                  : 700);
+
+                          columns = Math.Clamp(
+                              (int)MathF.Ceiling(
+                                  MapRows * aspect),
+                              32,
+                              MaxColumns);
+
+                          float halfWidth =
+                              cachedRange * aspect;
+
+                          float stepX =
+                              2f * halfWidth / columns;
+
+                          float stepZ =
+                              2f * cachedRange / MapRows;
+
+                          for (int z = 0; z < MapRows; z++)
+                          {
+                              int wz = Terrain.ToCell(
+                                  cachedZ -
+                                  cachedRange +
+                                  (z + 0.5f) * stepZ);
+
+                              for (int x = 0; x < columns; x++)
+                              {
+                                  int wx = Terrain.ToCell(
+                                      cachedX -
+                                      halfWidth +
+                                      (x + 0.5f) * stepX);
+
+                                  TerrainChunk chunk =
+                                      terrain.GetChunkAtCell(
+                                          wx,
+                                          wz);
+
+                                  if (chunk == null ||
+                                      chunk.State !=
+                                      TerrainChunkState.Valid)
+                                  {
+                                      cells[x, z] =
+                                          new Color(25, 34, 46);
+
+                                      continue;
+                                  }
+
+                                  cells[x, z] =
+                                      GetTerrainColor(
+                                          terrain,
+                                          wx,
+                                          wz);
+                              }
+                          }
+                      }
+
+                      private Vector2 Project(
+                          Vector3 world,
+                          Vector2 center,
+                          float scale)
+                      {
+                          return center + new Vector2(
+                              (world.X - cachedX) * scale,
+                              (world.Z - cachedZ) * scale);
+                      }
+
+                      private static bool IsInside(
+                          Vector2 p,
+                          Vector2 a,
+                          Vector2 b)
+                      {
+                          return p.X >= a.X &&
+                              p.X <= b.X &&
+                              p.Y >= a.Y &&
+                              p.Y <= b.Y;
+                      }
+
+                      private static void DrawPoint(
+                          FlatBatch2D batch,
+                          Vector2 p,
+                          float radius,
+                          Color color)
+                      {
+                          batch.QueueDisc(
+                              p,
+                              new Vector2(radius + 2f),
+                              0f,
+                              new Color(10, 15, 20),
+                              16);
+
+                          batch.QueueDisc(
+                              p,
+                              new Vector2(radius),
+                              0f,
+                              color,
+                              16);
+                      }
+
+                      public override void Draw(
+                          Widget.DrawContext dc)
+                      {
+                          ComponentPlayer player =
+                              state.Player;
+
+                          if (!state.Alive ||
+                              player?.ComponentBody == null)
+                          {
+                              return;
+                          }
+
+                          Terrain terrain =
+                              player.m_subsystemTerrain?.Terrain;
+
+                          if (terrain == null)
+                              return;
+
+                          Vector2 a =
+                              WidgetToScreen(Vector2.Zero);
+
+                          Vector2 b =
+                              WidgetToScreen(ActualSize);
+
+                          float width = b.X - a.X;
+                          float height = b.Y - a.Y;
+
+                          if (width < 10f || height < 10f)
+                              return;
+
+                          float aspect = width / height;
+
+                          RefreshTerrain(terrain, aspect);
+
+                          if (columns <= 0 || cachedRange <= 0)
+                              return;
+
+                          float unit = Math.Clamp(
+                              height / 720f,
+                              0.65f,
+                              2.5f);
+
+                          Vector2 center =
+                              (a + b) * 0.5f;
+
+                          float scale =
+                              height / (cachedRange * 2f);
+
+                          float pixelX = width / columns;
+                          float pixelZ = height / MapRows;
+
+                          FlatBatch2D batch =
+                              dc.PrimitivesRenderer2D.FlatBatch();
+
+                          BitmapFont bitmapFont =
+                              BitmapFont.DebugFont;
+
+                          FontBatch2D font =
+                              dc.PrimitivesRenderer2D.FontBatch(
+                                  bitmapFont,
+                                  1);
+
+                          batch.QueueQuad(
+                              a,
+                              b,
+                              0f,
+                              new Color(20, 28, 40));
+
+                          for (int z = 0; z < MapRows; z++)
+                          {
+                              for (int x = 0; x < columns; x++)
+                              {
+                                  Vector2 p = a +
+                                      new Vector2(
+                                          x * pixelX,
+                                          z * pixelZ);
+
+                                  batch.QueueQuad(
+                                      p,
+                                      p + new Vector2(
+                                          pixelX + 0.25f,
+                                          pixelZ + 0.25f),
+                                      0f,
+                                      cells[x, z]);
+                              }
+                          }
+
+                          AdvancedMapState active =
+                              owner.GetMapState(
+                                  player.PlayerData);
+
+                          Vector2 home =
+                              Project(
+                                  player.PlayerData.SpawnPosition,
+                                  center,
+                                  scale);
+
+                          if (IsInside(home, a, b))
+                          {
+                              DrawPoint(
+                                  batch,
+                                  home,
+                                  6f * unit,
+                                  new Color(255, 217, 53));
+
+                              DrawTextCentered(
+                                  font,
+                                  bitmapFont,
+                                  "HOME",
+                                  home - new Vector2(
+                                      0f, 16f * unit),
+                                  unit,
+                                  new Color(255, 237, 152));
+                          }
+
+                          for (int i =
+                              active.DeathHistory.Count - 1;
+                              i >= 0;
+                              i--)
+                          {
+                              Vector2 death = Project(
+                                  active.DeathHistory[i],
+                                  center,
+                                  scale);
+
+                              if (!IsInside(death, a, b))
+                                  continue;
+
+                              DrawPoint(
+                                  batch,
+                                  death,
+                                  i == 0
+                                      ? 6f * unit
+                                      : 4f * unit,
+                                  i == 0
+                                      ? new Color(255, 65, 65)
+                                      : new Color(156, 66, 70));
+
+                              DrawTextCentered(
+                                  font,
+                                  bitmapFont,
+                                  "D" + (i + 1),
+                                  death - new Vector2(
+                                      0f, 15f * unit),
+                                  unit,
+                                  Color.White);
+                          }
+
+                          SavedWaypoint selected =
+                              state.Storage.Current;
+
+                          foreach (SavedWaypoint wp
+                              in state.Storage.Points)
+                          {
+                              Vector2 marker =
+                                  Project(
+                                      wp.Position,
+                                      center,
+                                      scale);
+
+                              if (!IsInside(marker, a, b))
+                                  continue;
+
+                              Color color =
+                                  WaypointColors[wp.ColorIndex];
+
+                              DrawPoint(
+                                  batch,
+                                  marker,
+                                  wp == selected
+                                      ? 7f * unit
+                                      : 4.5f * unit,
+                                  color);
+
+                              if (wp == selected ||
+                                  cachedRange <= 128)
+                              {
+                                  DrawTextCentered(
+                                      font,
+                                      bitmapFont,
+                                      wp.Name,
+                                      marker -
+                                          new Vector2(
+                                              0f,
+                                              17f * unit),
+                                      unit,
+                                      color);
+                              }
+                          }
+
+                          Vector3 pos =
+                              player.ComponentBody.Position;
+
+                          Vector2 playerPoint =
+                              Project(pos, center, scale);
+
+                          if (IsInside(playerPoint, a, b))
+                          {
+                              DrawPlayerArrow(
+                                  batch,
+                                  player.GameWidget.ActiveCamera,
+                                  playerPoint,
+                                  12f * unit);
+                          }
+
+                          batch.QueueQuad(
+                              a,
+                              new Vector2(
+                                  b.X,
+                                  a.Y + 58f * unit),
+                              0f,
+                              new Color(8, 14, 23, 195));
+
+                          batch.QueueQuad(
+                              new Vector2(
+                                  a.X,
+                                  b.Y - 105f * unit),
+                              b,
+                              0f,
+                              new Color(8, 14, 23, 185));
+
+                          string header =
+                              $"X:{Terrain.ToCell(pos.X)}  " +
+                              $"Y:{Terrain.ToCell(pos.Y)}  " +
+                              $"Z:{Terrain.ToCell(pos.Z)}" +
+                              $"   |   {state.Range}m";
+
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              header,
+                              new Vector2(
+                                  center.X,
+                                  a.Y + 27f * unit),
+                              1.35f * unit,
+                              Color.White);
+
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              "N",
+                              new Vector2(
+                                  center.X,
+                                  a.Y + 76f * unit),
+                              1.4f * unit,
+                              new Color(255, 105, 99));
+
+                          string info =
+                              "WAYPOINTS: " +
+                              state.Storage.Points.Count +
+                              "/100";
+
+                          Color textColor =
+                              new Color(160, 225, 255);
+
+                          if (selected != null)
+                          {
+                              int distance =
+                                  (int)MathF.Round(
+                                      MapDistance(
+                                          selected.Position,
+                                          pos));
+
+                              info =
+                                  selected.Name +
+                                  "  |  " +
+                                  distance +
+                                  "m  |  " +
+                                  (state.Storage.Selected + 1) +
+                                  "/" +
+                                  state.Storage.Points.Count;
+
+                              textColor =
+                                  WaypointColors[
+                                      selected.ColorIndex];
+                          }
+
+                          if (Environment.TickCount64 <
+                              state.MessageUntil)
+                          {
+                              info = state.Message;
+                              textColor = Color.White;
+                          }
+
+                          if (!state.Storage.Writable)
+                          {
+                              info += "  [READ ONLY]";
+                          }
+
+                          DrawTextCentered(
+                              font,
+                              bitmapFont,
+                              info,
+                              new Vector2(
+                                  center.X,
+                                  b.Y - 88f * unit),
+                              1.05f * unit,
+                              textColor);
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Validate Build 2
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          source = "\n".join(
+              p.read_text(encoding="utf-8")
+              for p in Path("SurvivalPlus").rglob("*.cs")
+              if "obj" not in p.parts
+          )
+
+          checks = {
+              "Stack 999": "MaxStackSize = 999",
+              "Vein Miner 30": "MaxVeinBlocks = 30",
+              "Death limit 3": "DeathHistory.Count > 3",
+              "Mob HP": "DrawMobHealthBars(",
+              "Clean UI": "UpdateCleanUI(",
+              "Full Map HUD": "UpdateExplorationHUD(",
+              "Touch Map": "HandleMapPan(",
+              "Waypoint storage": "class WaypointStorage",
+              "Fishing rules": "class FishingRules",
+              "Backpack rules": "class BackpackRules",
+              "Final tool use": "durability - damage + 1",
+              "Keep inventory": "DeadBeforeDrops"
+          }
+
+          for name, token in checks.items():
+              if token not in source:
+                  raise RuntimeError(
+                      "Missing source: " + name
+                  )
+
+              print("Found:", name)
+
+          print("Build 2 source validation complete")
+          PY
+
+      - name: Compile Alpha 4 Build 2
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            --configuration Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package Alpha 4 Build 2
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha4-Build2.scmod \
+            modinfo.json SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha4-Build2.scmod
+
+      - name: Download Alpha 4 Build 2
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Build2
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Prepare clean source archive
+        if: always()
+        run: |
+          rm -rf SurvivalPlus/bin SurvivalPlus/obj
+
+      - name: Download Build 2 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-Build2-Source
+          path: |
+            SurvivalPlus/**/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Build summary
+        if: success()
+        run: |
+          echo "## SurvivalPlus Alpha 4 Build 2" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Wide World Map" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Single-finger map navigation" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Hide survival HUD on map" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Restore HUD after closing" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Final durability correction" >> "$GITHUB_STEP_SUMMARY"
+          echo "- 3 temporary death markers" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android testing required" >> "$GITHUB_STEP_SUMMARY"
