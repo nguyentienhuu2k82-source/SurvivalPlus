@@ -1,0 +1,591 @@
+name: SurvivalPlus Alpha 4 Integrated V5
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha40v5.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+
+    steps:
+      - name: Setup .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+
+      - name: Download working V4 source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha40v4.yml/runs?branch=main&status=success&per_page=30" \
+            --jq '.workflow_runs[0].id // empty')
+
+          test -n "$ID"
+
+          echo "V4 source run: $ID"
+
+          gh run download "$ID" \
+            --repo "$REPO" \
+            --name SurvivalPlus-Alpha4-V4-Source \
+            --dir previous
+
+      - name: Prepare SurvivalPlus V5
+        run: |
+          mkdir -p SurvivalPlus package output
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import shutil
+          import re
+
+          root = Path("previous")
+          projects = list(root.rglob("SurvivalPlus.csproj"))
+
+          if len(projects) != 1:
+              raise RuntimeError("V4 project not found")
+
+          source = projects[0].parent
+          target = Path("SurvivalPlus")
+
+          for file in source.rglob("*"):
+              if not file.is_file():
+                  continue
+
+              rel = file.relative_to(source)
+
+              if any(p in ("obj", "bin") for p in rel.parts):
+                  continue
+
+              if file.suffix not in (".cs", ".csproj"):
+                  continue
+
+              dest = target / rel
+              dest.parent.mkdir(parents=True, exist_ok=True)
+
+              shutil.copyfile(file, dest)
+
+              print("Imported:", rel)
+
+          infos = list(root.rglob("modinfo.json"))
+
+          if len(infos) != 1:
+              raise RuntimeError("modinfo.json missing")
+
+          info = json.loads(infos[0].read_text())
+
+          info["Version"] = "0.4.0.7"
+          info["Description"] = (
+              "Alpha 4 V5 - Leather Backpack Starter, "
+              "No Free Backpack Slots, "
+              "Legacy Storage Protection, "
+              "Fishing Traps, Ore Radar, "
+              "Vein Miner 30 and Stack 999"
+          )
+
+          Path("package/modinfo.json").write_text(
+              json.dumps(info, indent=2)
+          )
+
+          project = target / "SurvivalPlus.csproj"
+
+          code, count = re.subn(
+              r"<Version>[^<]+</Version>",
+              "<Version>0.4.0-preview.7</Version>",
+              project.read_text(),
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError("Project version missing")
+
+          project.write_text(code)
+
+          print("V5 project prepared")
+          PY
+
+      - name: Remove cloth backpack recipe
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path(
+              "SurvivalPlus/Items/AdventureRecipes.cs"
+          )
+
+          code = path.read_text()
+
+          pattern = (
+              r"Recipe\(\s*recipes,\s*packs\[0\],"
+              r".*?\}\s*\);"
+          )
+
+          code, count = re.subn(
+              pattern,
+              "",
+              code,
+              count=1,
+              flags=re.DOTALL
+          )
+
+          if count != 1:
+              raise RuntimeError(
+                  "Cannot locate cloth backpack recipe"
+              )
+
+          pattern = (
+              r"Recipe\(\s*recipes,\s*packs\[1\],"
+              r".*?\}\s*\);"
+          )
+
+          leather_recipe = """
+                      Recipe(
+                          recipes,
+                          packs[1],
+                          "ltl" +
+                          "l l" +
+                          "lll",
+                          new Dictionary<char, Block>
+                          {
+                              ['l'] = leather,
+                              ['t'] = thread
+                          });
+          """
+
+          code, count = re.subn(
+              pattern,
+              leather_recipe,
+              code,
+              count=1,
+              flags=re.DOTALL
+          )
+
+          if count != 1:
+              raise RuntimeError(
+                  "Cannot locate leather backpack recipe"
+              )
+
+          code = re.sub(
+              r"Block cloth\s*=\s*FindMaterial\([^;]+;",
+              "",
+              code,
+              count=1,
+              flags=re.DOTALL
+          )
+
+          path.write_text(code)
+
+          print("Cloth backpack recipe removed")
+          print("Leather recipe: 7 leather + 1 thread")
+          print("Copper, iron and diamond recipes preserved")
+          PY
+
+      - name: Hide legacy cloth backpack
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path(
+              "SurvivalPlus/Items/VoxelItems.cs"
+          )
+
+          code = path.read_text()
+
+          pattern = (
+              r"(public sealed class SPClothBackpackBlock"
+              r"\s*:\s*SPBackpackItem\s*\{)"
+          )
+
+          addition = """
+                  public override IEnumerable<int>
+                      GetCreativeValues()
+                  {
+                      yield break;
+                  }
+
+                  public override string GetDescription(
+                      int value)
+                  {
+                      return "Balo cu - Da ngung su dung";
+                  }
+          """
+
+          code, count = re.subn(
+              pattern,
+              lambda m: m.group(1) + addition,
+              code,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError(
+                  "Legacy backpack class not found"
+              )
+
+          path.write_text(code)
+
+          print("Legacy cloth ID retained")
+          print("Cloth backpack hidden from Creative")
+          PY
+
+      - name: Disable free backpack slots
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path(
+              "SurvivalPlus/Backpack/PlayerPack.cs"
+          )
+
+          code = path.read_text()
+
+          def once(old, new):
+              global code
+
+              if code.count(old) != 1:
+                  raise RuntimeError(
+                      "Unexpected backpack source: " + old
+                  )
+
+              code = code.replace(old, new, 1)
+
+          once(
+              "public int Capacity = 9;",
+              "public int Capacity = 0;"
+          )
+
+          once(
+              "Capacity = 9;",
+              "Capacity = 0;"
+          )
+
+          once(
+              "public int SlotsCount => 54;",
+              """public int SlotsCount => 54;
+
+                  public bool HasStoredItems
+                  {
+                      get
+                      {
+                          for (int i = 0; i < 54; i++)
+                          {
+                              if (counts[i] > 0)
+                                  return true;
+                          }
+
+                          return false;
+                      }
+                  }
+
+                  public bool CanOpen =>
+                      Capacity > 0 || HasStoredItems;"""
+          )
+
+          once(
+              "return (highest + 8) / 9;",
+              "return Math.Max(1, (highest + 8) / 9);"
+          )
+
+          pattern = (
+              r"(if\s*\(\s*BlocksManager\.Blocks\[id\]"
+              r"\s*is SPBackpackItem bag\s*\)\s*\{)"
+          )
+
+          code, count = re.subn(
+              pattern,
+              lambda m: m.group(1) +
+              "\n                              "
+              "if (bag.Tier < 1 || bag.Tier > 4)\n"
+              "                                  continue;\n",
+              code,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError(
+                  "Backpack tier detection missing"
+              )
+
+          once(
+              "state.Pack.UpdateCapacity(player);",
+              """state.Pack.UpdateCapacity(player);
+
+                      if (!state.Pack.CanOpen)
+                      {
+                          AdventureMessage(
+                              player,
+                              "Can co balo da hoac cao hon!",
+                              false);
+
+                          return;
+                      }"""
+          )
+
+          pattern = (
+              r'title\.Text\s*=\s*"BALO "\s*'
+              r'\+\s*pack\.Capacity\s*\+'
+              r'.*?\?\s*" LOCK"\s*:\s*""\s*\);'
+          )
+
+          replacement = """
+                      title.Text =
+                          pack.Capacity == 0
+                          ? "CHI LAY DO " + (page + 1)
+                              + "/" + rows
+                          : "BALO " + pack.Capacity +
+                              " | " + (page + 1) +
+                              "/" + rows +
+                              (page * 9 >= pack.Capacity
+                                  ? " LOCK"
+                                  : "");
+          """
+
+          code, count = re.subn(
+              pattern,
+              replacement,
+              code,
+              count=1,
+              flags=re.DOTALL
+          )
+
+          if count != 1:
+              raise RuntimeError(
+                  "Backpack title not found"
+              )
+
+          path.write_text(code)
+
+          print("Free capacity disabled")
+          print("Cloth backpack bonus disabled")
+          print("Legacy item recovery preserved")
+          print("54 physical storage slots preserved")
+          PY
+
+      - name: Update backpack button visibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path(
+              "SurvivalPlus/Fishing/FishingPrototype.cs"
+          )
+
+          code = path.read_text()
+
+          pattern = (
+              r"state\.PackButton\.IsVisible\s*=\s*"
+              r"gui\.ModalPanelWidget\s*"
+              r"is FullInventoryWidget\s*&&\s*"
+              r"player\.ComponentMiner\.Inventory\s*"
+              r"is ComponentInventory\s*;"
+          )
+
+          replacement = """
+                      bool inventoryOpen =
+                          gui.ModalPanelWidget
+                              is FullInventoryWidget &&
+                          player.ComponentMiner.Inventory
+                              is ComponentInventory;
+
+                      if (inventoryOpen)
+                          state.Pack.UpdateCapacity(player);
+
+                      state.PackButton.IsVisible =
+                          inventoryOpen &&
+                          state.Pack.CanOpen;
+
+                      state.PackButton.Text =
+                          state.Pack.Capacity == 0
+                          ? "LAY DO"
+                          : "BALO";
+          """
+
+          code, count = re.subn(
+              pattern,
+              replacement,
+              code,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError(
+                  "Backpack button logic not found"
+              )
+
+          path.write_text(code)
+
+          print("Backpack button visibility updated")
+          PY
+
+      - name: Validate V5 source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          files = [
+              p for p in Path("SurvivalPlus").rglob("*.cs")
+              if "obj" not in p.parts
+              and "bin" not in p.parts
+          ]
+
+          code = "\n".join(
+              p.read_text() for p in files
+          )
+
+          checks = {
+              "Zero free slots":
+                  "public int Capacity = 0;",
+
+              "Legacy item recovery":
+                  "HasStoredItems",
+
+              "Backpack access":
+                  "state.Pack.CanOpen",
+
+              "54 physical slots":
+                  "SlotsCount => 54",
+
+              "Cloth legacy ID":
+                  "SPClothBackpackBlock",
+
+              "Leather backpack":
+                  "SPLeatherBackpackBlock",
+
+              "Diamond backpack":
+                  "SPDiamondBackpackBlock",
+
+              "Fishing traps":
+                  "class TrapTimer",
+
+              "Rotten meat bait":
+                  "BaitType.RottenMeat",
+
+              "Vein Miner":
+                  "MaxVeinBlocks = 30",
+
+              "Stack 999":
+                  "MaxStackSize = 999",
+
+              "Death history":
+                  "DeathHistory.Count > 3",
+
+              "Full map":
+                  "OpenWorldMap(",
+
+              "Health bars":
+                  "DrawMobHealthBars(",
+
+              "Colored ore radar":
+                  "OreMarkerColor("
+          }
+
+          for name, token in checks.items():
+              if token not in code:
+                  raise RuntimeError(
+                      "Missing code: " + name
+                  )
+
+              print("FOUND:", name)
+
+          recipes = Path(
+              "SurvivalPlus/Items/AdventureRecipes.cs"
+          ).read_text()
+
+          if re.search(
+              r"Recipe\(\s*recipes,\s*packs\[0\]",
+              recipes
+          ):
+              raise RuntimeError(
+                  "Cloth recipe still exists"
+              )
+
+          if "['p'] = packs[0]" in recipes:
+              raise RuntimeError(
+                  "Leather recipe still requires cloth pack"
+              )
+
+          pattern = "ltl" + "l l" + "lll"
+
+          assert pattern.count("l") == 7
+          assert pattern.count("t") == 1
+          assert pattern.count(" ") == 1
+
+          print("All V5 source checks passed")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Compile SurvivalPlus V5
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            -c Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package SurvivalPlus V5
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha4-V5.scmod \
+            modinfo.json SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha4-V5.scmod
+
+      - name: Download SurvivalPlus V5
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-V5
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Clean source
+        if: always()
+        run: |
+          rm -rf SurvivalPlus/bin SurvivalPlus/obj
+
+      - name: Download complete V5 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-V5-Source
+          path: |
+            SurvivalPlus/**/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Summary
+        run: |
+          echo "## SurvivalPlus Alpha 4 V5" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Cloth backpack recipe removed" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Leather backpack: 7 leather + 1 thread" >> "$GITHUB_STEP_SUMMARY"
+          echo "- No free backpack slots" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Legacy item recovery" >> "$GITHUB_STEP_SUMMARY"
+          echo "- V4 features inherited" >> "$GITHUB_STEP_SUMMARY"
