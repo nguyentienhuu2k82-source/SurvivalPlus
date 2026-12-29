@@ -1,0 +1,533 @@
+name: SurvivalPlus Alpha 4 Integrated V3
+
+on:
+  push:
+    paths:
+      - '.github/workflows/alpha40v3.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+
+    steps:
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Download working V2 source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          ID=$(gh api \
+            "repos/$REPO/actions/workflows/alpha40v2.yml/runs?branch=main&status=success&per_page=30" \
+            --jq '.workflow_runs[0].id // empty')
+
+          test -n "$ID"
+
+          echo "V2 source run: $ID"
+
+          gh run download "$ID" \
+            --repo "$REPO" \
+            --name SurvivalPlus-Alpha4-V2-Source \
+            --dir previous
+
+      - name: Prepare Integrated V3
+        run: |
+          mkdir -p SurvivalPlus package output report
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import shutil
+          import re
+
+          root = Path("previous")
+          projects = list(root.rglob("SurvivalPlus.csproj"))
+
+          if len(projects) != 1:
+              raise RuntimeError("V2 project not found")
+
+          source = projects[0].parent
+          target = Path("SurvivalPlus")
+
+          for f in source.rglob("*"):
+              if not f.is_file():
+                  continue
+
+              rel = f.relative_to(source)
+
+              if any(p in ("bin", "obj") for p in rel.parts):
+                  continue
+
+              if f.suffix not in (".cs", ".csproj"):
+                  continue
+
+              dest = target / rel
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(f, dest)
+
+              print("Imported:", rel)
+
+          infos = list(root.rglob("modinfo.json"))
+
+          if len(infos) != 1:
+              raise RuntimeError("Missing modinfo.json")
+
+          info = json.loads(infos[0].read_text())
+
+          info["Version"] = "0.4.0.5"
+
+          info["Description"] = (
+              "Alpha 4 V3 - Fishing Bait, Rotten Meat, "
+              "Raw Meat, Raw Fish, Weather Bonus, "
+              "Voxel Rods, Backpack Items and Exploration"
+          )
+
+          Path("package/modinfo.json").write_text(
+              json.dumps(info, indent=2)
+          )
+
+          project = target / "SurvivalPlus.csproj"
+          code = project.read_text()
+
+          code, count = re.subn(
+              r"<Version>[^<]+</Version>",
+              "<Version>0.4.0-preview.5</Version>",
+              code,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError("Project version missing")
+
+          project.write_text(code)
+
+          print("Integrated V3 ready")
+          PY
+
+      - name: Restore Survivalcraft API
+        run: |
+          dotnet nuget add source \
+            https://nuget.fury.io/survivalcraftapi \
+            --name SCAPI
+
+          dotnet restore SurvivalPlus/SurvivalPlus.csproj
+
+      - name: Identify native bait blocks
+        run: |
+          dotnet tool install --tool-path ./tools \
+            ilspycmd --version 9.1.0.7988
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess
+          import re
+
+          root = Path.home() / ".nuget/packages"
+          names = set()
+
+          for dll in root.glob("survivalcraftapi.*/**/*.dll"):
+              result = subprocess.run(
+                  ["./tools/ilspycmd", "-l", "c", str(dll)],
+                  capture_output=True,
+                  text=True
+              )
+
+              for line in result.stdout.splitlines():
+                  match = re.match(
+                      r"Class Game\.([A-Za-z0-9_]+)$",
+                      line.strip()
+                  )
+
+                  if match:
+                      name = match.group(1)
+
+                      if any(
+                          word in name.lower()
+                          for word in (
+                              "meat", "fish", "rotten",
+                              "flesh", "worm", "bait",
+                              "ingot", "string", "canvas",
+                              "leather", "diamond", "cotton"
+                          )
+                      ):
+                          names.add(name)
+
+          report = "\n".join(sorted(names))
+
+          print("=== NATIVE MATERIALS ===")
+          print(report)
+
+          Path("report/NativeMaterials.txt").write_text(report)
+
+          rotten = [
+              name for name in names
+              if name in (
+                  "RottenMeatBlock",
+                  "RottenFleshBlock",
+                  "RottenRawMeatBlock",
+                  "SpoiledMeatBlock"
+              )
+          ]
+
+          if not rotten:
+              print(
+                  "::warning::Rotten meat class not confirmed. "
+                  "Check NativeMaterials.txt."
+              )
+
+          if not names:
+              raise RuntimeError("API class scan failed")
+          PY
+
+      - name: Create fishing bait system
+        run: |
+          cat > SurvivalPlus/Fishing/FishingBait.cs <<'EOF'
+          using System;
+          using Engine;
+          using Game;
+
+          namespace SurvivalPlus
+          {
+              public sealed partial class SurvivalPlusLoader
+              {
+                  private enum BaitType
+                  {
+                      None,
+                      RottenMeat,
+                      RawMeat,
+                      RawFish
+                  }
+
+                  private static BaitType IdentifyBait(int value)
+                  {
+                      int id = Terrain.ExtractContents(value);
+
+                      if (id <= 0 ||
+                          id >= BlocksManager.Blocks.Length)
+                          return BaitType.None;
+
+                      Block block = BlocksManager.Blocks[id];
+
+                      if (block == null)
+                          return BaitType.None;
+
+                      if (block is RawFishBlock)
+                          return BaitType.RawFish;
+
+                      switch (block.GetType().Name)
+                      {
+                          case "RottenMeatBlock":
+                          case "RottenFleshBlock":
+                          case "RottenRawMeatBlock":
+                          case "SpoiledMeatBlock":
+                              return BaitType.RottenMeat;
+
+                          case "RawMeatBlock":
+                          case "RawBirdBlock":
+                              return BaitType.RawMeat;
+
+                          default:
+                              return BaitType.None;
+                      }
+                  }
+
+                  private static float GetBaitBonus(
+                      BaitType type)
+                  {
+                      return type switch
+                      {
+                          BaitType.RottenMeat => 0.30f,
+                          BaitType.RawMeat => 0.20f,
+                          BaitType.RawFish => 0.35f,
+                          _ => 0f
+                      };
+                  }
+
+                  private static string GetBaitName(
+                      BaitType type)
+                  {
+                      return type switch
+                      {
+                          BaitType.RottenMeat =>
+                              "Thit thoi +30%",
+
+                          BaitType.RawMeat =>
+                              "Thit song +20%",
+
+                          BaitType.RawFish =>
+                              "Ca song +35%",
+
+                          _ => "Khong moi"
+                      };
+                  }
+
+                  private static BaitType FindFishingBait(
+                      ComponentMiner miner,
+                      out int slot,
+                      out int value)
+                  {
+                      slot = -1;
+                      value = 0;
+
+                      IInventory inventory = miner?.Inventory;
+
+                      if (inventory == null)
+                          return BaitType.None;
+
+                      int selected =
+                          inventory.ActiveSlotIndex;
+
+                      int next = selected + 1;
+
+                      if (selected < 0 ||
+                          next >= inventory.VisibleSlotsCount ||
+                          next >= inventory.SlotsCount)
+                      {
+                          return BaitType.None;
+                      }
+
+                      if (inventory.GetSlotCount(next) <= 0)
+                          return BaitType.None;
+
+                      int item =
+                          inventory.GetSlotValue(next);
+
+                      BaitType type = IdentifyBait(item);
+
+                      if (type == BaitType.None)
+                          return type;
+
+                      slot = next;
+                      value = item;
+
+                      return type;
+                  }
+
+                  private static BaitType ConsumeFishingBait(
+                      ComponentMiner miner)
+                  {
+                      BaitType type =
+                          FindFishingBait(
+                              miner,
+                              out int slot,
+                              out int expectedValue);
+
+                      if (type == BaitType.None)
+                          return BaitType.None;
+
+                      IInventory inventory = miner.Inventory;
+
+                      if (inventory.GetSlotValue(slot)
+                          != expectedValue ||
+                          inventory.GetSlotCount(slot) <= 0)
+                      {
+                          return BaitType.None;
+                      }
+
+                      int removed =
+                          inventory.RemoveSlotItems(slot, 1);
+
+                      return removed == 1
+                          ? type
+                          : BaitType.None;
+                  }
+              }
+          }
+          EOF
+
+      - name: Integrate bait into fishing gameplay
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path(
+              "SurvivalPlus/Fishing/FishingPrototype.cs"
+          )
+
+          code = path.read_text()
+
+          def replace_once(old, new):
+              global code
+
+              if code.count(old) != 1:
+                  raise RuntimeError(
+                      "Unexpected source: " + old
+                  )
+
+              code = code.replace(old, new, 1)
+
+          replace_once(
+              "public int RodSlot;",
+              "public int RodSlot;\n"
+              "            public BaitType UsedBait;"
+          )
+
+          replace_once(
+              "double wait =",
+              "session.UsedBait = ConsumeFishingBait(miner);\n"
+              "            float baitBonus = "
+              "GetBaitBonus(session.UsedBait);\n\n"
+              "            double wait ="
+          )
+
+          code, count = re.subn(
+              r"(fishingRandom\.NextDouble\(\),\s*)"
+              r"0f,(\s*rain\);)",
+              r"\1baitBonus,\2",
+              code,
+              count=1
+          )
+
+          if count != 1:
+              raise RuntimeError(
+                  "Cannot integrate bait bonus"
+              )
+
+          replace_once(
+              '"Da tha cau!"',
+              '"Da tha cau! " + '
+              'GetBaitName(session.UsedBait)'
+          )
+
+          code = code.replace(
+              "CA CAN CAU! KE0 NGAY!",
+              "CA CAN CAU! KEO NGAY!"
+          )
+
+          code = code.replace(
+              "Keo qua som!",
+              "Keo qua som! Ca chua can cau."
+          )
+
+          code = code.replace(
+              "Ca da thoat!",
+              "Ca da thoat! Hay thu lai."
+          )
+
+          path.write_text(code)
+
+          print("Bait consumption integrated")
+          print("Rotten meat bonus: 30%")
+          print("Raw meat bonus: 20%")
+          print("Raw fish bonus: 35%")
+          print("Weather bonus preserved")
+          PY
+
+      - name: Validate V3 integration
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          files = [
+              f for f in Path("SurvivalPlus").rglob("*.cs")
+              if "obj" not in f.parts
+              and "bin" not in f.parts
+          ]
+
+          source = "\n".join(
+              f.read_text() for f in files
+          )
+
+          checks = {
+              "Rotten meat bait":"BaitType.RottenMeat",
+              "Raw meat bait":"BaitType.RawMeat",
+              "Raw fish bait":"BaitType.RawFish",
+              "Consume bait":"ConsumeFishingBait(miner)",
+              "Bait bonus":"float baitBonus",
+              "Wood rod":"SPWoodRodBlock",
+              "Diamond rod":"SPDiamondRodBlock",
+              "Backpack":"SPDiamondBackpackBlock",
+              "Vein Miner":"MaxVeinBlocks = 30",
+              "Stack":"MaxStackSize = 999",
+              "Mob HP":"DrawMobHealthBars",
+              "Full Map":"OpenWorldMap",
+              "Ore Radar":"ScanOre",
+              "Cave Map":"CaveColor",
+              "Death history":"DeathHistory.Count > 3"
+          }
+
+          for name, token in checks.items():
+              if token not in source:
+                  raise RuntimeError(
+                      "Missing source: " + name
+                  )
+              print("FOUND:", name)
+
+          print("Total C# files:", len(files))
+          PY
+
+      - name: Compile Integrated V3
+        run: |
+          dotnet build SurvivalPlus/SurvivalPlus.csproj \
+            -c Release \
+            --no-restore \
+            --verbosity minimal
+
+      - name: Package Integrated V3
+        run: |
+          cp SurvivalPlus/bin/Release/net9.0/SurvivalPlus.dll package/
+
+          cd package
+
+          zip -9 ../output/SurvivalPlus-Alpha4-V3.scmod \
+            modinfo.json SurvivalPlus.dll
+
+          cd ..
+
+          unzip -t output/SurvivalPlus-Alpha4-V3.scmod
+
+      - name: Download SurvivalPlus V3
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-V3
+          path: output/*.scmod
+          if-no-files-found: error
+          retention-days: 60
+
+      - name: Prepare clean source
+        if: always()
+        run: |
+          rm -rf SurvivalPlus/bin SurvivalPlus/obj
+
+      - name: Download V3 source
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-Alpha4-V3-Source
+          path: |
+            SurvivalPlus/**/*.cs
+            SurvivalPlus/*.csproj
+            package/modinfo.json
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Download material report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SurvivalPlus-NativeMaterials
+          path: report/NativeMaterials.txt
+          if-no-files-found: warn
+          retention-days: 60
+
+      - name: Summary
+        run: |
+          echo "## SurvivalPlus Alpha 4 V3" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Rotten meat bait +30%" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Raw meat bait +20%" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Raw fish bait +35%" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Optional bait system" >> "$GITHUB_STEP_SUMMARY"
+          echo "- V2 features inherited" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android testing required" >> "$GITHUB_STEP_SUMMARY"
